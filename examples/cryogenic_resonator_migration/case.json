@@ -1,0 +1,15 @@
+{
+  "case_id": "cryogenic-resonator-zh-example",
+  "title": "低温氮化铌超导微谐振器表面钝化与退相干抑制",
+  "task_file": "task.md",
+  "duration_min": 8,
+  "output_contract": {
+    "status": {"type": "string", "enum": ["success", "partial", "failed"]},
+    "deck": "string",
+    "speaker_notes": "string",
+    "evidence_map": "string",
+    "export_checks": "string",
+    "report_md": {"type": "path", "value": "adaptation-evidence-report.md"},
+    "unresolved_issues": {"type": "array", "items": "string"}
+  }
+}

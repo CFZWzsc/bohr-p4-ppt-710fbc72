@@ -1,0 +1,16 @@
+{
+  "case_id": "photonics-reflow-benchmark-example",
+  "title": "Ultralow-Loss Silicon-Nitride Microresonators via Multistep Reflow",
+  "task_file": "task.md",
+  "audience": "photonics conference audience",
+  "duration_min": 10,
+  "output_contract": {
+    "deck": {"type": "path", "value": "deck.pptx"},
+    "deck_pdf": {"type": "path", "value": "deck.pdf"},
+    "format_spec": {"type": "path", "value": "format-spec.json"},
+    "evidence_map": {"type": "path", "value": "slide-evidence-map.json"},
+    "export_checks": {"type": "path", "value": "slide-export-checks.json"},
+    "speaker_notes": {"type": "path", "value": "speaker-notes.md"},
+    "unresolved_issues": {"type": "array", "items": "string"}
+  }
+}

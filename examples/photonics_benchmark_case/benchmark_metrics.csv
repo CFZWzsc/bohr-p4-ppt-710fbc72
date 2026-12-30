@@ -1,0 +1,4 @@
+Fabrication Route,Measured Loss (dB/m),Control Loss (dB/m),Chip Yield (%)
+Standard Dry Etch,0.185,0.210,76.4
+Single-Stage Anneal,0.089,0.112,84.1
+Dual Thermal Reflow,0.034,0.048,94.6
