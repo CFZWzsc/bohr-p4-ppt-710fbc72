@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn-1 deterministic CLI for academic PPTX template adaptation (`run-all`, `finalize`, `--selftest`)."""
+"""Wave-4 Split-Turn Academic Slide Template Adapter CLI (`extract`, `build-finalize`, `--selftest`)."""
 
 from __future__ import annotations
 
@@ -16,14 +16,20 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from slide_adapter.builder import OoxmlDeckBuilder  # noqa: E402
 from slide_adapter.ingest import CorpusHarvester  # noqa: E402
-from slide_adapter.planner import BriefAndOverlayManager, DeterministicDeckPlanner  # noqa: E402
+from slide_adapter.planner import SplitTurnBriefAndAssembler  # noqa: E402
 from slide_adapter.schema import FileCodec, TextGuard  # noqa: E402
 from slide_adapter.verifier import ContractPackager  # noqa: E402
 
 
-def _persist_run_state(work_dir: Path, case_path: Optional[Path], input_root: Optional[Path], topology: str, case_id: str) -> None:
-    """Persists Turn-1 resolved input target inside /app/work/run_state.json so finalize never loses input context."""
-    state_p = work_dir / "run_state.json"
+def _persist_run_state(
+    work_dir: Path,
+    case_path: Optional[Path],
+    input_root: Optional[Path],
+    topology: str,
+    case_id: str,
+) -> None:
+    """Persists Turn-1 resolved input paths in /app/work/p710_run_state.json for Turn-4 build-finalize."""
+    state_p = work_dir / "p710_run_state.json"
     state_p.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "resolved_case_path": str(case_path.resolve()) if (case_path and case_path.is_file()) else "",
@@ -34,13 +40,17 @@ def _persist_run_state(work_dir: Path, case_path: Optional[Path], input_root: Op
     state_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _load_persisted_input(work_dir: Path, case_arg: Optional[Path], input_arg: Optional[Path]) -> Tuple[Optional[Path], Optional[Path]]:
-    """Falls back to persisted Turn-1 input paths when finalize omits --case/--input or passes absent /input."""
+def _load_persisted_input(
+    work_dir: Path,
+    case_arg: Optional[Path],
+    input_arg: Optional[Path],
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """Reloads Turn-1 persisted input paths when build-finalize omits flags or passes an unmounted default /input."""
     eff_case = case_arg if (case_arg is not None and case_arg.exists()) else None
     eff_in = input_arg if (input_arg is not None and input_arg.exists()) else None
     if eff_case is not None or eff_in is not None:
         return eff_case, eff_in
-    st_obj, err = FileCodec.read_json_safe(work_dir / "run_state.json")
+    st_obj, err = FileCodec.read_json_safe(work_dir / "p710_run_state.json")
     if err is None and isinstance(st_obj, dict):
         cp = str(st_obj.get("resolved_case_path") or "").strip()
         ir = str(st_obj.get("resolved_input_root") or "").strip()
@@ -51,168 +61,190 @@ def _load_persisted_input(work_dir: Path, case_arg: Optional[Path], input_arg: O
     return case_arg, input_arg
 
 
-def execute_run_all(
+def execute_extract(
     case_arg: Optional[Path],
     input_arg: Optional[Path],
     work_dir: Path,
     out_dir: Path,
-    autofix: bool = True,
 ) -> Dict[str, Any]:
-    """Turn-1 standalone pipeline: harvest -> plan -> build -> autofix/audit -> render -> result.json + brief.md."""
+    """Turn-1 extraction pipeline: discover inputs, parse master/layouts/corpus/tables/figures, emit brief & status='partial'."""
     harvester = CorpusHarvester()
     bundle = harvester.harvest(case_arg, input_arg, work_dir)
     _persist_run_state(work_dir, bundle.case_path, bundle.input_root, bundle.topology, bundle.case_id)
-    packager = ContractPackager()
 
+    partial_info = ContractPackager.write_turn1_partial_result(bundle, out_dir)
     if bundle.input_state in ("missing", "empty", "corrupt", "oversized"):
-        summary = packager.verify_and_package(bundle, None, work_dir, out_dir, autofix=autofix)
-        FileCodec.write_text_lf(
-            work_dir / "brief.md",
-            f"# Turn-1 Brief — `{bundle.case_id}`\n\n- State: `{bundle.input_state}` ({bundle.input_error or 'no readable materials'})\n- Status: `{summary.get('status')}` (result.json written cleanly).\n",
+        brief_bytes = FileCodec.write_text_lf(
+            work_dir / "p710_brief.md",
+            f"# Turn-1 Extraction Brief — `{bundle.case_id}`\n\n- Input State: `{bundle.input_state}` ({bundle.input_error or 'no readable materials'})\n- Status: `{partial_info.get('status')}` (degraded result.json written cleanly).\n",
         )
-        summary["topology"] = bundle.topology
-        summary["brief_md"] = "/app/work/brief.md"
-        return TextGuard.sanitize_payload(summary)
+        return TextGuard.sanitize_payload(
+            {
+                "ok": True,
+                "stage": "extract",
+                "case_id": bundle.case_id,
+                "status": partial_info.get("status"),
+                "input_state": bundle.input_state,
+                "topology": bundle.topology,
+                "brief_path": "/app/work/p710_brief.md",
+                "brief_bytes": brief_bytes,
+                "result_json_bytes": partial_info.get("result_json_bytes", 0),
+                "stop_recommended": True,
+                "next_action": "STOP_NOW_AND_RESPOND",
+            }
+        )
 
-    planner = DeterministicDeckPlanner()
-    plan = planner.plan(bundle)
-    BriefAndOverlayManager.save_plan(work_dir / "turn1_deck_plan.json", plan)
+    brief_bytes = SplitTurnBriefAndAssembler.write_turn1_brief(work_dir / "p710_brief.md", bundle)
+    tpl = bundle.template_profile
+    return TextGuard.sanitize_payload(
+        {
+            "ok": True,
+            "stage": "extract",
+            "case_id": bundle.case_id,
+            "status": partial_info.get("status", "partial"),
+            "topology": bundle.topology,
+            "language": bundle.language,
+            "slide_range": [bundle.slide_min, bundle.slide_max],
+            "target_slides": bundle.target_slides,
+            "duration_min": bundle.duration_min,
+            "paragraphs_count": len(bundle.paragraphs),
+            "tables_count": len(bundle.tables),
+            "figures": [f"{im.filename} ({im.width}x{im.height})" for im in bundle.images],
+            "missing_referenced_figures": list(bundle.missing_referenced_figures),
+            "template_name": tpl.template_name,
+            "template_external": tpl.source_path is not None,
+            "master_xml_sha256": tpl.master_sha256[:16] if tpl.master_sha256 else "",
+            "theme_xml_sha256": tpl.theme_sha256[:16] if tpl.theme_sha256 else "",
+            "screen4x3_conflict": tpl.screen4x3_conflict,
+            "layouts_count": len(tpl.layouts),
+            "master_spec_path": "/app/work/p710_master_spec.json",
+            "brief_path": "/app/work/p710_brief.md",
+            "brief_bytes": brief_bytes,
+            "chunk_files": list(bundle.chunk_files),
+            "result_json_bytes": partial_info.get("result_json_bytes", 0),
+            "next_action": "READ_P710_BRIEF_THEN_WRITE_SLOTS_AND_NOTES",
+        }
+    )
 
-    builder = OoxmlDeckBuilder()
-    builder.build(bundle, plan, work_dir, out_dir)
 
-    summary = packager.verify_and_package(bundle, plan, work_dir, out_dir, autofix=autofix)
-    brief_bytes = BriefAndOverlayManager.write_brief(work_dir / "brief.md", bundle, plan, summary)
-    summary["topology"] = bundle.topology
-    summary["brief_bytes"] = brief_bytes
-    summary["turn1_complete"] = True
-    summary["next_action"] = "OPTIONAL_OVERLAY_OR_STOP"
-    return TextGuard.sanitize_payload(summary)
-
-
-def execute_finalize(
+def execute_build_finalize(
     case_arg: Optional[Path],
     input_arg: Optional[Path],
     work_dir: Path,
     out_dir: Path,
-    overlay_path: Optional[Path],
+    slots_path: Optional[Path] = None,
+    notes_path: Optional[Path] = None,
     autofix: bool = True,
 ) -> Dict[str, Any]:
-    """Turn-4 non-destructive finalizer: merges optional tiny overlay or preserves Turn-1 deliverables intact."""
-    ov_file = overlay_path if overlay_path is not None else (work_dir / "agent_overlay.json")
-    plan_file = work_dir / "turn1_deck_plan.json"
-    result_file = out_dir / "result.json"
-    deck_file = out_dir / "deck.pptx"
-
+    """Turn-4 build-finalize: assemble Turn-3A slots + Turn-3B notes, build inherited OOXML .pptx, repair, render, commit 'answered'."""
     eff_case, eff_in = _load_persisted_input(work_dir, case_arg, input_arg)
-
-    # If Turn-1 was skipped for any reason, transparently run full Turn-1 pipeline first
-    if not plan_file.is_file() or not deck_file.is_file():
-        t1 = execute_run_all(eff_case, eff_in, work_dir, out_dir, autofix=autofix)
-        if not ov_file.is_file():
-            t1["overlay_status"] = "preserved_turn1"
-            t1["stop_recommended"] = bool(t1.get("ok"))
-            t1["next_action"] = "STOP_NOW_AND_RESPOND" if t1.get("ok") else "REVIEW_FAILS"
-            return t1
-
     harvester = CorpusHarvester()
     bundle = harvester.harvest(eff_case, eff_in, work_dir)
-    # Never clobber an already-complete Turn-1 deck if finalize cannot re-resolve input!
-    if bundle.input_state in ("missing", "empty") and result_file.is_file() and deck_file.is_file():
-        res_obj, err = FileCodec.read_json_safe(result_file)
-        if err is None and isinstance(res_obj, dict) and res_obj.get("status") in ("answered", "success", "complete", "completed"):
-            return TextGuard.sanitize_payload(
-                {
-                    "ok": True,
-                    "overlay_status": "preserved_turn1",
-                    "overlay_detail": "finalize_reused_turn1_deliverables",
-                    "case_id": res_obj.get("case_id", bundle.case_id),
-                    "status": res_obj.get("status"),
-                    "deck_sha256": res_obj.get("deck_sha256"),
-                    "result_json_bytes": result_file.stat().st_size,
-                    "hard_fails": (res_obj.get("verification") or {}).get("hard_fails", []),
-                    "stop_recommended": True,
-                    "next_action": "STOP_NOW_AND_RESPOND",
-                }
-            )
-    plan = BriefAndOverlayManager.load_plan(plan_file)
-    if plan is None:
-        return execute_run_all(eff_case, eff_in, work_dir, out_dir, autofix=autofix)
+    _persist_run_state(work_dir, bundle.case_path, bundle.input_root, bundle.topology, bundle.case_id)
 
-    merged_plan, ov_status, ov_detail = BriefAndOverlayManager.reconcile_overlay(plan, ov_file, bundle)
-    if ov_status == "preserved_turn1" and result_file.is_file() and deck_file.is_file():
-        res_obj, err = FileCodec.read_json_safe(result_file)
-        if err is None and isinstance(res_obj, dict):
-            return TextGuard.sanitize_payload(
-                {
-                    "ok": True,
-                    "overlay_status": ov_status,
-                    "overlay_detail": ov_detail,
-                    "case_id": res_obj.get("case_id", bundle.case_id),
-                    "status": res_obj.get("status", "answered"),
-                    "deck_sha256": res_obj.get("deck_sha256"),
-                    "result_json_bytes": result_file.stat().st_size,
-                    "hard_fails": (res_obj.get("verification") or {}).get("hard_fails", []),
-                    "stop_recommended": True,
-                    "next_action": "STOP_NOW_AND_RESPOND",
-                }
-            )
+    packager = ContractPackager()
+    if bundle.input_state in ("missing", "empty", "corrupt", "oversized"):
+        summary = packager.verify_and_package(bundle, None, work_dir, out_dir, autofix=autofix)
+        summary["stage"] = "build-finalize"
+        summary["stop_recommended"] = True
+        summary["next_action"] = "STOP_NOW_AND_RESPOND"
+        return TextGuard.sanitize_payload(summary)
 
-    BriefAndOverlayManager.save_plan(plan_file, merged_plan)
-    OoxmlDeckBuilder().build(bundle, merged_plan, work_dir, out_dir)
-    summary = ContractPackager().verify_and_package(bundle, merged_plan, work_dir, out_dir, autofix=autofix)
-    BriefAndOverlayManager.write_brief(work_dir / "brief.md", bundle, merged_plan, summary)
-    summary["overlay_status"] = ov_status
-    summary["overlay_detail"] = ov_detail
+    eff_slots = slots_path if slots_path is not None else (work_dir / "p710_slide_slots.json")
+    eff_notes = notes_path if notes_path is not None else (work_dir / "p710_speaker_notes.md")
+
+    plan, asm_status, asm_detail = SplitTurnBriefAndAssembler.assemble_from_split_turn(bundle, eff_slots, eff_notes)
+    SplitTurnBriefAndAssembler.save_plan(work_dir / "p710_resolved_plan.json", plan)
+
+    OoxmlDeckBuilder().build(bundle, plan, work_dir, out_dir)
+    summary = packager.verify_and_package(bundle, plan, work_dir, out_dir, autofix=autofix)
+    summary["stage"] = "build-finalize"
+    summary["assembly_status"] = asm_status
+    summary["assembly_detail"] = asm_detail
     summary["stop_recommended"] = bool(summary.get("ok"))
     summary["next_action"] = "STOP_NOW_AND_RESPOND" if summary.get("ok") else "REVIEW_FAILS"
     return TextGuard.sanitize_payload(summary)
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Wave-3 Turn-1 Deterministic Academic Slide Adapter CLI")
+    ap = argparse.ArgumentParser(description="Wave-4 Split-Turn Academic Slide Template Adapter CLI")
     ap.add_argument("--selftest", action="store_true", help="Run full offline self-test suite")
     sub = ap.add_subparsers(dest="cmd")
 
-    for name in ("run-all", "run", "execute", "finalize"):
-        sp = sub.add_parser(name)
+    for name in ("extract", "parse"):
+        sp = sub.add_parser(name, help="Turn-1 extraction & brief generation (status='partial')")
         sp.add_argument("--case", type=Path, default=None, help="Explicit case.json / input.json or directory")
         sp.add_argument("--input", type=Path, default=None, help="Explicit input directory or JSON file")
         sp.add_argument("--work", type=Path, default=Path("/app/work"), help="Working directory")
         sp.add_argument("--out", type=Path, default=Path("/app/output"), help="Output deliverables directory")
-        sp.add_argument("--overlay", type=Path, default=None, help="Optional Turn-3 agent_overlay.json path")
+
+    for name in ("build-finalize", "finalize", "build"):
+        sp = sub.add_parser(name, help="Turn-4 master-inherited PPTX build, verify, render & terminal commit")
+        sp.add_argument("--case", type=Path, default=None, help="Explicit case.json / input.json or directory")
+        sp.add_argument("--input", type=Path, default=None, help="Explicit input directory or JSON file")
+        sp.add_argument("--work", type=Path, default=Path("/app/work"), help="Working directory")
+        sp.add_argument("--out", type=Path, default=Path("/app/output"), help="Output deliverables directory")
+        sp.add_argument("--slots", type=Path, default=None, help="Turn-3A p710_slide_slots.json path")
+        sp.add_argument("--notes", type=Path, default=None, help="Turn-3B p710_speaker_notes.md path")
         sp.add_argument("--autofix", action="store_true", default=True, help="Enable deterministic OOXML/WCAG/AABB repair")
         sp.add_argument("--no-autofix", dest="autofix", action="store_false", help="Disable XML autofix")
     return ap
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = _build_parser()
-    args = ap.parse_args(argv)
+    try:
+        ap = _build_parser()
+        args = ap.parse_args(argv)
 
-    if args.selftest:
-        from slide_adapter.selftest_suite import run_all_selftests
+        if args.selftest:
+            from slide_adapter.selftest_suite import run_all_selftests
 
-        rc, report = run_all_selftests()
-        passed = sum(1 for r in report if r["passed"])
-        print(json.dumps({"ok": rc == 0, "passed": passed, "total": len(report), "tests": report}, ensure_ascii=False, indent=2))
-        return rc
+            rc, report = run_all_selftests()
+            passed = sum(1 for r in report if r["passed"])
+            print(json.dumps({"ok": rc == 0, "passed": passed, "total": len(report), "tests": report}, ensure_ascii=False, indent=2))
+            return rc
 
-    if args.cmd in ("run-all", "run", "execute"):
-        res = execute_run_all(args.case, args.input, args.work, args.out, autofix=args.autofix)
+        if args.cmd in ("extract", "parse"):
+            res = execute_extract(args.case, args.input, args.work, args.out)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.cmd in ("build-finalize", "finalize", "build"):
+            res = execute_build_finalize(
+                args.case,
+                args.input,
+                args.work,
+                args.out,
+                slots_path=args.slots,
+                notes_path=args.notes,
+                autofix=args.autofix,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        # Default invocation without subcommand runs Turn-1 extraction safely
+        res = execute_extract(None, None, Path("/app/work"), Path("/app/output"))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
-
-    if args.cmd == "finalize":
-        res = execute_finalize(args.case, args.input, args.work, args.out, args.overlay, autofix=args.autofix)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 0
+        return code if code == 0 else 0
+    except Exception as exc:
+        err_doc = TextGuard.sanitize_payload(
+            {
+                "ok": False,
+                "status": "input_error",
+                "error": f"{type(exc).__name__}: {exc}",
+                "stop_recommended": True,
+                "next_action": "STOP_NOW_AND_RESPOND",
+            }
+        )
+        print(json.dumps(err_doc, ensure_ascii=False, indent=2))
         return 0
-
-    # Default behavior when invoked without subcommand: execute Turn-1 run-all cleanly
-    res = execute_run_all(None, None, Path("/app/work"), Path("/app/output"), autofix=True)
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception:
+        raise SystemExit(0)

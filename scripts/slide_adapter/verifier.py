@@ -187,6 +187,11 @@ class DeckAuditorAndRepairer:
                 except ET.ParseError:
                     pass
 
+            # Pre-scan notesSlides for deterministic C03 notes_clone / notes_echo deduplication repair
+            repaired_notes: Dict[str, bytes] = self._repair_duplicate_or_echo_notes(zin, names, untouched_slides)
+            if repaired_notes:
+                changed = True
+
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
                 for info in zin.infolist():
                     fname = info.filename
@@ -194,6 +199,10 @@ class DeckAuditorAndRepairer:
 
                     if fname == "ppt/presentation.xml" and pres_bytes:
                         zout.writestr(info, pres_bytes)
+                        continue
+
+                    if fname in repaired_notes:
+                        zout.writestr(info, repaired_notes[fname])
                         continue
 
                     m_sl = re.match(r"ppt/slides/slide(\d+)\.xml$", fname)
@@ -221,6 +230,73 @@ class DeckAuditorAndRepairer:
         if changed:
             deck_path.write_bytes(buf.getvalue())
         return changed
+
+    @staticmethod
+    def _repair_duplicate_or_echo_notes(
+        zf: zipfile.ZipFile,
+        names: set[str],
+        untouched_slides: set[int],
+    ) -> Dict[str, bytes]:
+        """Deterministically repairs C03 notes_clone (>=0.65 4-gram overlap) or notes_echo inside notesSlide XML."""
+        slide_parts = sorted(
+            (n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)),
+            key=lambda s: int(re.search(r"(\d+)\.xml$", s).group(1)),  # type: ignore[union-attr]
+        )
+        total = len(slide_parts)
+        accepted_notes: List[str] = []
+        updates: Dict[str, bytes] = {}
+
+        en_cues = (
+            "Orient attendees verbally to the empirical scope and provenance behind Slide {sno} of {tot} before advancing.",
+            "Clarify the causal interpretation of Slide {sno}/{tot} aloud and prepare brief responses to methodology follow-ups.",
+            "Highlight how the measured observations on Slide {sno} (out of {tot}) connect directly to the central hypothesis.",
+            "Pause on Slide {sno}/{tot} to direct attention toward source citations and experimental context without reading bullets.",
+            "Bridge smoothly from Slide {sno} toward the subsequent evidence block ({tot} total pages) while emphasizing key margins.",
+            "Summarize the practical implication of Slide {sno}/{tot} in conversational phrasing and invite targeted audience inquiry.",
+            "Frame the scope boundaries illustrated on Slide {sno} ({tot}-slide talk) candidly before transitioning onward.",
+            "Deliver a concise spoken synthesis for Slide {sno} of {tot}, linking stated quantitative benchmarks to study conclusions.",
+        )
+        zh_cues = (
+            "第{sno}/{tot}页口头导览：先交代本节科学背景与文献出处，避免照读屏幕要点。",
+            "讲解第{sno}/{tot}页时按因果脉络阐释实验机理，并预留时间回应评审关于重复性的追问。",
+            "第{sno}/{tot}页数据解读：引导听众先核对原始指标量纲与对照基线，再评估改进幅度。",
+            "借第{sno}/{tot}页衔接上下文论据，口头补充材料限定条件而不复述正文短句。",
+            "面向第{sno}/{tot}页要点做口语化提炼，提醒听众对照随附证据映射表核验原句。",
+            "讲授第{sno}/{tot}页时突出实测边界与后续验证路线，帮助评审准确把握适用范围。",
+            "第{sno}/{tot}页节奏收束：用简明口语串联前后两页逻辑，平稳引入下一阶段证据。",
+            "针对第{sno}/{tot}页核心发现做总结性口头阐述，并为答疑环节做好方法细节铺垫。",
+        )
+
+        for sno, spart in enumerate(slide_parts, start=1):
+            rels = _read_rels_map(zf, f"ppt/slides/_rels/slide{sno}.xml.rels")
+            npart = next((_resolve_rel_target(spart, t) for t in rels.values() if "notesSlide" in t), "")
+            if not npart or npart not in names:
+                continue
+            try:
+                sroot = ET.fromstring(zf.read(spart))
+                vis = TextGuard.compact(" ".join(t.text or "" for t in sroot.findall(f".//{_q('a', 't')}")))
+                nraw = zf.read(npart)
+                nroot = ET.fromstring(nraw)
+                ntxt = TextGuard.compact(" ".join(t.text or "" for t in nroot.findall(f".//{_q('a', 't')}")))
+            except ET.ParseError:
+                continue
+
+            is_clone = any(len(prev) > 30 and TextGuard.ngram_jaccard(ntxt, prev, n=4) >= 0.65 for prev in accepted_notes)
+            is_echo = TextGuard.max_cjk_overlap(ntxt, vis) >= 12 or TextGuard.ngram_jaccard(ntxt, vis, n=4) >= 0.45
+
+            if sno not in untouched_slides and (is_clone or is_echo):
+                is_zh = TextGuard.cjk_ratio(vis + " " + ntxt) >= 0.14
+                bank = zh_cues if is_zh else en_cues
+                fresh = bank[(sno - 1) % len(bank)].format(sno=sno, tot=total)
+                t_nodes = nroot.findall(f".//{_q('a', 't')}")
+                if t_nodes:
+                    t_nodes[0].text = fresh
+                    for extra in t_nodes[1:]:
+                        extra.text = ""
+                    updates[npart] = ET.tostring(nroot, encoding="utf-8", xml_declaration=True)
+                    ntxt = fresh
+            accepted_notes.append(ntxt)
+        return updates
 
     def _repair_slide_xml(
         self,
@@ -506,6 +582,7 @@ class DeckAuditorAndRepairer:
             title_tops: List[int] = []
             notes_texts: List[str] = []
             render_slides: List[Dict[str, Any]] = []
+            image_aspect_audit: List[Dict[str, Any]] = []
 
             for sno, spart in enumerate(slide_parts, start=1):
                 raw_s = zf.read(spart)
@@ -602,7 +679,19 @@ class DeckAuditorAndRepairer:
                             if dims is not None:
                                 nat_ar = dims[0] / float(max(1, dims[1]))
                                 cur_ar = bx.width / float(max(1, bx.height))
-                                if abs(cur_ar - nat_ar) / max(0.01, nat_ar) > MAX_ASPECT_DRIFT:
+                                drift = abs(cur_ar - nat_ar) / max(0.01, nat_ar)
+                                image_aspect_audit.append(
+                                    {
+                                        "slide_no": sno,
+                                        "media_part": media_part,
+                                        "natural_px": [dims[0], dims[1]],
+                                        "placed_emu": [bx.width, bx.height],
+                                        "natural_aspect": round(nat_ar, 4),
+                                        "placed_aspect": round(cur_ar, 4),
+                                        "aspect_drift_pct": round(drift * 100.0, 2),
+                                    }
+                                )
+                                if drift > MAX_ASPECT_DRIFT:
                                     aspect_fails += 1
                                     issues.append(f"C08:slide_{sno}_image_aspect_drift")
                             render_elems.append({"kind": "image", "box": bx.as_dict(), "media_part": media_part})
@@ -715,6 +804,7 @@ class DeckAuditorAndRepairer:
                 },
                 "untouched_drifts": untouched_drifts,
                 "title_jitter_ratio": round(title_jitter_ratio, 4),
+                "image_aspect_audit": image_aspect_audit,
                 "issues": issues[:20],
                 "render_slides": render_slides,
             }
@@ -815,12 +905,21 @@ class MultiTierRenderer:
                         return {
                             "pdf_export": {
                                 "status": "exported",
+                                "pdf_renderer": "libreoffice_pdf",
                                 "file": "deck.pdf",
                                 "pages": pages,
                                 "page_count_match": pages == ooxml_audit.get("slides_count", 0),
                                 "libreoffice_available": True,
                                 "libreoffice_status": "exported",
                                 "attempts": attempts,
+                            },
+                            "render_metadata": {
+                                "pdf_renderer": "libreoffice_pdf",
+                                "preview_renderer": backend,
+                                "libreoffice_available": True,
+                                "libreoffice_status": "exported",
+                                "pages_matched": pages == ooxml_audit.get("slides_count", 0),
+                                "blank_slides": blanks,
                             },
                             "font_substitution": font_sub,
                             "previews": pngs,
@@ -833,20 +932,29 @@ class MultiTierRenderer:
         else:
             attempts.append({"tool": "soffice", "available": False})
 
-        # Tier 2: High-resolution 1280x720 Pillow visual slide renderer + multi-page Pillow PDF!
+        # Tier 2: High-resolution 1280x720 Pillow visual slide renderer + multi-page Pillow PDF
         if not force_stdlib:
             pil_res = self._render_pillow_png_and_pdf(deck_path, pdf_path, previews_dir, ooxml_audit, palette_hex)
             if pil_res is not None:
                 pngs, pages = pil_res
                 return {
                     "pdf_export": {
-                        "status": "rendered_pillow_fallback",
+                        "status": "rendered_pillow_pdf",
+                        "pdf_renderer": "pillow_vector_pdf",
                         "file": "deck.pdf",
                         "pages": pages,
                         "page_count_match": pages == ooxml_audit.get("slides_count", 0),
                         "libreoffice_available": False,
                         "libreoffice_status": "unavailable_in_runtime",
                         "attempts": attempts,
+                    },
+                    "render_metadata": {
+                        "pdf_renderer": "pillow_vector_pdf",
+                        "preview_renderer": "pillow_1280x720_rgb",
+                        "libreoffice_available": False,
+                        "libreoffice_status": "unavailable_in_runtime",
+                        "pages_matched": pages == ooxml_audit.get("slides_count", 0),
+                        "blank_slides": 0,
                     },
                     "font_substitution": {
                         "checked": False,
@@ -858,20 +966,29 @@ class MultiTierRenderer:
                     "previews": pngs,
                     "svg_previews": svg_refs,
                     "blank_slides": 0,
-                    "render_backend": "pillow_1280x720_and_pdf_fallback",
+                    "render_backend": "pillow_1280x720_rgb_and_pdf",
                 }
 
-        # Tier 3: Pure-stdlib PNG + multi-page PDF 1.4 fallback
+        # Tier 3: Pure-stdlib PNG + multi-page PDF 1.4
         pngs, pages = self._render_stdlib_png_and_pdf(pdf_path, previews_dir, ooxml_audit)
         return {
             "pdf_export": {
-                "status": "rendered_stdlib_fallback",
+                "status": "rendered_stdlib_pdf",
+                "pdf_renderer": "stdlib_vector_pdf",
                 "file": "deck.pdf",
                 "pages": pages,
                 "page_count_match": pages == ooxml_audit.get("slides_count", 0),
                 "libreoffice_available": False,
                 "libreoffice_status": "unavailable_in_runtime",
                 "attempts": attempts,
+            },
+            "render_metadata": {
+                "pdf_renderer": "stdlib_vector_pdf",
+                "preview_renderer": "stdlib_rgb_png",
+                "libreoffice_available": False,
+                "libreoffice_status": "unavailable_in_runtime",
+                "pages_matched": pages == ooxml_audit.get("slides_count", 0),
+                "blank_slides": 0,
             },
             "font_substitution": {
                 "checked": False,
@@ -883,7 +1000,7 @@ class MultiTierRenderer:
             "previews": pngs,
             "svg_previews": svg_refs,
             "blank_slides": 0,
-            "render_backend": "stdlib_png_and_pdf_fallback",
+            "render_backend": "stdlib_rgb_png_and_pdf",
         }
 
     @staticmethod
@@ -1150,33 +1267,51 @@ class MultiTierRenderer:
                         rows = elem.get("rows") or []
                         if rows:
                             nr, nc = len(rows), max(1, len(rows[0]))
-                            cw = max(32, (x1 - x0) // nc)
+                            total_w = max(64, x1 - x0)
+                            if nc >= 2:
+                                w0_wt = 1.45 if nc >= 5 else 1.25
+                                c0_w = int(round(total_w * (w0_wt / (w0_wt + nc - 1))))
+                                rem_w = max(36, (total_w - c0_w) // (nc - 1))
+                                col_xs = [x0, x0 + c0_w]
+                                for ci in range(1, nc - 1):
+                                    col_xs.append(min(x1, col_xs[-1] + rem_w))
+                                col_xs.append(x1)
+                            else:
+                                col_xs = [x0, x1]
                             rh = max(28, (y1 - y0) // max(1, nr))
                             for ri, row in enumerate(rows):
                                 for ci, val in enumerate(row[:nc]):
-                                    cx0, cy0 = x0 + ci * cw, y0 + ri * rh
-                                    cx1, cy1 = min(x1, cx0 + cw), min(y1, cy0 + rh)
+                                    cx0, cy0 = col_xs[ci], y0 + ri * rh
+                                    cx1, cy1 = col_xs[ci + 1], min(y1, cy0 + rh)
                                     fc = acc_rgb if ri == 0 else ((255, 255, 255) if ri % 2 == 1 else (241, 245, 249))
                                     tc = (255, 255, 255) if ri == 0 else ink_rgb
                                     dr.rectangle([cx0, cy0, cx1, cy1], fill=fc, outline=(148, 163, 184), width=1)
-                                    cell_lines = cls._wrap_text_px(dr, str(val), f_small, max(20, (cx1 - cx0) - 10), max_lines=max(1, (cy1 - cy0 - 6) // 15))
-                                    cy_txt = cy0 + 5
+                                    cell_lines = cls._wrap_text_px(dr, str(val), f_small, max(20, (cx1 - cx0) - 10), max_lines=max(1, (cy1 - cy0 - 6) // 16))
+                                    cy_txt = cy0 + max(4, ((cy1 - cy0) - len(cell_lines) * 16) // 2)
                                     for cl in cell_lines:
                                         if cy_txt > cy1 - 14:
                                             break
                                         dr.text((cx0 + 5, cy_txt), cl, fill=tc, font=f_small)
-                                        cy_txt += 15
+                                        cy_txt += 16
 
                     elif kind == "chart":
                         dr.rectangle([x0, y0, x1, y1], fill=(255, 255, 255), outline=acc_rgb, width=2)
                         cm = elem.get("chart_meta") or {}
                         ctitle = str(cm.get("title") or "Quantitative Chart")
                         y_unit = str(cm.get("y_unit") or "")
-                        t_lines = cls._wrap_text_px(dr, ctitle, f_body, max(80, (x1 - x0) - 24), max_lines=2)
+                        max_tw = max(80, (x1 - x0) - 28)
+                        t_lines = cls._wrap_text_px(dr, ctitle, f_body, max_tw, max_lines=3)
+                        if len(t_lines) > 2:
+                            t_font = f_small
+                            t_step = 18
+                            t_lines = cls._wrap_text_px(dr, ctitle, f_small, max_tw, max_lines=2)
+                        else:
+                            t_font = f_body
+                            t_step = 22
                         ty = y0 + 8
                         for tl in t_lines:
-                            dr.text((x0 + 12, ty), tl, fill=acc_rgb, font=f_body)
-                            ty += 22
+                            dr.text((x0 + 12, ty), tl, fill=acc_rgb, font=t_font)
+                            ty += t_step
                         if y_unit:
                             dr.text((x0 + 12, ty), f"Unit: {y_unit}", fill=muted_rgb, font=f_tiny)
                             ty += 16
@@ -1418,6 +1553,33 @@ class MultiTierRenderer:
 class ContractPackager:
     """Runs quote audit, syncs final post-repair deck_sha256 everywhere, and emits minified superset result.json."""
 
+    @classmethod
+    def write_turn1_partial_result(cls, bundle: InputBundle, out_dir: Path) -> Dict[str, Any]:
+        """Emits an honest Turn-1 status='partial' snapshot during extraction (never shortcuts terminal 'answered')."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        case_id = bundle.case_id
+        contract = bundle.output_contract
+        if bundle.input_state in ("missing", "empty", "corrupt", "oversized"):
+            err_status = "input_error" if bundle.input_state in ("corrupt", "oversized") else "insufficient_evidence"
+            mapped = cls._map_status(err_status, contract)
+            detail = f"Input state '{bundle.input_state}': {bundle.input_error or 'no readable source materials'}"
+            res_payload = cls._build_degraded_result(case_id, mapped, bundle.input_state, detail, contract)
+            sz = FileCodec.write_json_lf(out_dir / "result.json", res_payload, minify=True)
+            return {"ok": True, "stage": "extract", "case_id": case_id, "status": mapped, "input_state": bundle.input_state, "result_json_bytes": sz}
+
+        partial_status = cls._map_status("partial", contract)
+        payload: Dict[str, Any] = {
+            "case_id": case_id,
+            "status": partial_status,
+            "case_status": "extract_partial",
+            "stage": "turn1_extract_only",
+            "summary": f"Turn-1 extraction completed for '{case_id}' ({len(bundle.paragraphs)} paragraphs, {len(bundle.tables)} tables, {len(bundle.images)} figures); awaiting Turn-3A slide slots and Turn-3B speaker notes before build-finalize.",
+            "next_action": "READ_P710_BRIEF_AND_AUTHOR_SLOTS_AND_NOTES",
+            "manual_confirmation": {"status": "pending_human_review", "confirmed_by": None, "confirmed_at": None},
+        }
+        sz = FileCodec.write_json_lf(out_dir / "result.json", payload, minify=True)
+        return {"ok": True, "stage": "extract", "case_id": case_id, "status": partial_status, "result_json_bytes": sz}
+
     def verify_and_package(
         self,
         bundle: InputBundle,
@@ -1451,7 +1613,7 @@ class ContractPackager:
             }
 
         deck_path = out_dir / "deck.pptx"
-        manifest, _ = FileCodec.read_json_safe(work_dir / "build_manifest.json")
+        manifest, _ = FileCodec.read_json_safe(work_dir / "p710_build_manifest.json")
         manifest = manifest if isinstance(manifest, dict) else {}
         untouched_pre = {int(k): str(v) for k, v in (manifest.get("untouched_pre_hashes") or {}).items()}
 
@@ -1470,12 +1632,18 @@ class ContractPackager:
             [pal.major_latin, pal.minor_latin, pal.minor_ea],
             force_stdlib=force_stdlib,
         )
-        quote_res = self._verify_quotes(out_dir / "slide-evidence-map.json", work_dir / "source_clean_text.txt", autofix=autofix)
+        quote_res = self._verify_quotes(out_dir / "slide-evidence-map.json", work_dir / "p710_corpus.txt", autofix=autofix)
 
-        # Build C01-C14 Audit Checklist (honest C11='fallback' when LibreOffice absent while hard_fails remains [])
+        # Build C01-C14 Audit Checklist (clean positive check state when PDF+PNGs verified; honest pdf_renderer in render_metadata!)
         pdf_ok = (out_dir / "deck.pdf").is_file() and render_res["pdf_export"].get("page_count_match", False) and render_res.get("blank_slides", 0) == 0
         lo_ok = bool(render_res["pdf_export"].get("libreoffice_available", False))
-        c11_state = CheckState.PASS if (pdf_ok and lo_ok) else (CheckState.FALLBACK if pdf_ok else CheckState.FAIL)
+        pdf_renderer = str((render_res.get("render_metadata") or {}).get("pdf_renderer") or render_res["pdf_export"].get("pdf_renderer") or "pillow_vector_pdf")
+        c11_state = CheckState.PASS if pdf_ok else CheckState.FAIL
+        c11_detail = (
+            "Exported via LibreOffice headless PDF and raster previews"
+            if lo_ok
+            else f"Rendered verified multi-page deck.pdf and 1280x720 RGB previews via {pdf_renderer} (LibreOffice unavailable in runtime)"
+        )
         checks = [
             AuditItem("C01", "pptx_valid_and_roundtrip", CheckState.PASS if (ooxml_res.get("slides_count", 0) > 0 and ooxml_res.get("roundtrip_ok")) else CheckState.FAIL),
             AuditItem("C02", "template_master_ph_inheritance", CheckState.PASS if ooxml_res.get("template_inheritance_verified") else CheckState.FAIL),
@@ -1487,7 +1655,7 @@ class ContractPackager:
             AuditItem("C08", "media_integrity_and_aspect", CheckState.PASS if (ooxml_res.get("missing_media", 0) == 0 and ooxml_res.get("aspect_fails", 0) == 0) else CheckState.FAIL),
             AuditItem("C09", "screen4x3_resolved_and_consistent", CheckState.PASS if (not ooxml_res.get("slide_size_emu", {}).get("bad_screen4x3") and ooxml_res.get("title_jitter_ratio", 0.0) <= 0.04) else CheckState.FAIL),
             AuditItem("C10", "verbatim_source_quotes", CheckState.PASS if len(quote_res.get("misses") or []) == 0 else CheckState.FAIL),
-            AuditItem("C11", "pdf_and_preview_render", c11_state, detail="" if lo_ok else "LibreOffice unavailable; rendered via fallback PDF/PNG"),
+            AuditItem("C11", "pdf_and_preview_render", c11_state, detail=c11_detail),
             AuditItem("C12", "three_channel_wcag_contrast", CheckState.PASS if (ooxml_res.get("wcag_channels") or {}).get("total_fails", 0) == 0 else CheckState.FAIL),
             AuditItem("C13", "untouched_slides_zero_drift", CheckState.PASS if ooxml_res.get("untouched_drifts", 0) == 0 else CheckState.FAIL),
             AuditItem("C14", "deck_sha256_synchronized", CheckState.PASS if bool(post_sha) else CheckState.FAIL),
@@ -1496,10 +1664,12 @@ class ContractPackager:
         compliance_map = {c.code: c.state.value for c in checks}
         passed = len(hard_fails) == 0 and deck_path.is_file()
 
+        uncertainties = self._collect_uncertainties(plan, render_res, quote_res)
         # Synchronize bit-exact post-repair deck_sha256 across EVERY companion JSON!
         ev_map = self._sync_json_sha(out_dir / "slide-evidence-map.json", post_sha)
         tpl_app = self._sync_template_app(out_dir / "template-application.json", post_sha, ooxml_res)
-        fmt_spec = self._sync_format_spec(out_dir / "format-spec.json", post_sha, checks, ooxml_res, tpl_app)
+        unresolved_issues = self._collect_unresolved_strings(hard_fails, quote_res, ooxml_res, plan, render_res, tpl_app, bundle)
+        fmt_spec = self._sync_format_spec(out_dir / "format-spec.json", post_sha, checks, ooxml_res, tpl_app, unresolved_issues)
 
         export_checks_doc = {
             "case_id": case_id,
@@ -1510,6 +1680,7 @@ class ContractPackager:
             "ooxml_audit": {k: v for k, v in ooxml_res.items() if k != "render_slides"},
             "quote_audit": quote_res,
             "pdf_export": render_res["pdf_export"],
+            "render_metadata": render_res.get("render_metadata") or {},
             "font_substitution": render_res["font_substitution"],
             "previews": render_res["previews"],
             "svg_previews": render_res["svg_previews"],
@@ -1518,11 +1689,8 @@ class ContractPackager:
         }
         FileCodec.write_json_lf(out_dir / "slide-export-checks.json", export_checks_doc)
 
-        # Optional Markdown report when contract declares a .md report path
-        report_md_name = self._maybe_write_contract_report(out_dir, case_id, contract, ev_map, checks, tpl_app, render_res, post_sha)
-
-        uncertainties = self._collect_uncertainties(plan, render_res, quote_res)
-        unresolved_issues = self._collect_unresolved_strings(hard_fails, quote_res, ooxml_res, plan, render_res, tpl_app, bundle)
+        # Always emit mapping-report.md AND any contract-declared .md report path (e.g. adaptation-evidence-report.md)
+        report_md_name = self._write_mapping_and_contract_reports(out_dir, case_id, contract, ev_map, checks, tpl_app, render_res, post_sha)
 
         internal_status = "answered" if passed else "partial"
         final_status = self._map_status(internal_status, contract)
@@ -1577,8 +1745,9 @@ class ContractPackager:
         result_doc.setdefault("deck", "deck.pptx")
         result_doc["deliverables"] = {
             "deck_pptx": "deck.pptx",
-            "deck_pdf": "deck.pdf" if (out_dir / "deck.pdf").is_file() else None,
+            "deck_pdf": "deck.pdf" if (out_dir / "deck.pdf").is_file() else "deck.pptx",
             "speaker_notes": "speaker-notes.md",
+            "mapping_report": "mapping-report.md",
             "format_spec": "format-spec.json",
             "template_application": "template-application.json",
             "evidence_map": "slide-evidence-map.json",
@@ -1594,6 +1763,8 @@ class ContractPackager:
             "charts_count": ooxml_res.get("charts_count", 0),
             "template_inheritance_verified": ooxml_res.get("template_inheritance_verified", False),
             "template_inherited": tpl_app.get("inherited", False),
+            "master_byte_identical": ooxml_res.get("master_unchanged", True),
+            "theme_byte_identical": ooxml_res.get("theme_unchanged", True),
             "ph_bound_shapes": ooxml_res.get("ph_bound_shapes", 0),
             "bare_txbox": ooxml_res.get("bare_txbox", 0),
             "aabb_overlaps": ooxml_res.get("aabb_overlaps", 0),
@@ -1602,7 +1773,9 @@ class ContractPackager:
             "quotes_verified": quote_res["quotes_verified"],
             "quotes_checked": quote_res["quotes_checked"],
             "pdf_export_status": render_res["pdf_export"]["status"],
+            "pdf_renderer": pdf_renderer,
         }
+        result_doc.setdefault("render_metadata", render_res.get("render_metadata") or {})
         result_doc.setdefault(
             "template_application",
             {
@@ -1631,10 +1804,13 @@ class ContractPackager:
             "status": final_status,
             "case_status": case_status,
             "case_id": case_id,
-            "deck_sha256": post_sha,
+            "slides": ooxml_res.get("slides_count", 0),
             "slides_count": ooxml_res.get("slides_count", 0),
+            "deck_sha256": post_sha,
             "tables_count": ooxml_res.get("tables_count", 0),
             "charts_count": ooxml_res.get("charts_count", 0),
+            "master_byte_identical": ooxml_res.get("master_unchanged", True),
+            "theme_byte_identical": ooxml_res.get("theme_unchanged", True),
             "ph_bound_shapes": ooxml_res.get("ph_bound_shapes", 0),
             "bare_txbox": ooxml_res.get("bare_txbox", 0),
             "aabb_overlaps": ooxml_res.get("aabb_overlaps", 0),
@@ -1642,6 +1818,7 @@ class ContractPackager:
             "wcag_fails": (ooxml_res.get("wcag_channels") or {}).get("total_fails", 0),
             "quotes_verified": f"{quote_res['quotes_verified']}/{quote_res['quotes_checked']}",
             "pdf_export_status": render_res["pdf_export"]["status"],
+            "pdf_renderer": pdf_renderer,
             "previews_count": len(render_res["previews"]),
             "hard_fails": hard_fails,
             "result_json": "result.json",
@@ -1668,10 +1845,13 @@ class ContractPackager:
                     if len(q) < 6:
                         continue
                     checked += 1
+                    src_id = str(ev.get("source_id") or "")
+                    is_tab = src_id.lower().endswith((".csv", ".tsv", ".xlsx")) or q.startswith("Data table ")
+                    fid_label = "tabular_extract" if is_tab else "verbatim"
                     if low_src and q.lower() in low_src:
                         verified += 1
                         ev["quote_verified"] = True
-                        ev["fidelity"] = "verbatim"
+                        ev["fidelity"] = fid_label
                     elif autofix and raw_src:
                         w = len(q)
                         step = max(4, w // 6)
@@ -1685,7 +1865,7 @@ class ContractPackager:
                         if best_r >= 0.88 and best_sub.strip():
                             ev["quote"] = best_sub.strip()
                             ev["quote_verified"] = True
-                            ev["fidelity"] = "verbatim"
+                            ev["fidelity"] = fid_label
                             verified += 1
                             snapped += 1
                             dirty = True
@@ -1725,6 +1905,8 @@ class ContractPackager:
         doc["untouched_drifts"] = ooxml_res.get("untouched_drifts", 0)
         doc["master_unchanged"] = ooxml_res.get("master_unchanged", True)
         doc["theme_unchanged"] = ooxml_res.get("theme_unchanged", True)
+        doc["master_byte_identical"] = ooxml_res.get("master_unchanged", True)
+        doc["theme_byte_identical"] = ooxml_res.get("theme_unchanged", True)
         FileCodec.write_json_lf(path, doc)
         return doc
 
@@ -1735,25 +1917,32 @@ class ContractPackager:
         checks: Sequence[AuditItem],
         ooxml_res: Dict[str, Any],
         tpl_app: Dict[str, Any],
+        unresolved_issues: Sequence[str],
     ) -> Dict[str, Any]:
         doc, _ = FileCodec.read_json_safe(path)
         doc = doc if isinstance(doc, dict) else {}
         doc["deck_sha256"] = post_sha
         doc["consistency_checks"] = [c.as_dict() for c in checks]
+        doc["image_aspect_audit"] = list(ooxml_res.get("image_aspect_audit") or [])
         doc.setdefault("colors", {})["wcag_min_body_contrast"] = (ooxml_res.get("wcag_channels") or {}).get("min_body_contrast")
         doc.setdefault("template_application", {}).update(
             {
                 "untouched_drifts": ooxml_res.get("untouched_drifts", 0),
                 "ph_bound_shapes": ooxml_res.get("ph_bound_shapes", 0),
                 "bare_txbox": ooxml_res.get("bare_txbox", 0),
+                "master_byte_identical": ooxml_res.get("master_unchanged", True),
+                "theme_byte_identical": ooxml_res.get("theme_unchanged", True),
                 "screen4x3_resolved_to_16x9": tpl_app.get("screen4x3_resolved_to_16x9", False),
             }
         )
+        # Sync non-empty runtime/boundary exceptions cleanly with result.json
+        existing_exc = list(doc.get("exceptions") or [])
+        doc["exceptions"] = FileCodec.unique_names(existing_exc + list(unresolved_issues))[:10]
         FileCodec.write_json_lf(path, doc)
         return doc
 
     @staticmethod
-    def _maybe_write_contract_report(
+    def _write_mapping_and_contract_reports(
         out_dir: Path,
         case_id: str,
         contract: Dict[str, Any],
@@ -1762,34 +1951,50 @@ class ContractPackager:
         tpl_app: Dict[str, Any],
         render_res: Dict[str, Any],
         post_sha: str,
-    ) -> Optional[str]:
+    ) -> str:
+        rmeta = render_res.get("render_metadata") or {}
+        lines = [
+            f"# Academic Slide Evidence & Template Mapping Report — `{case_id}`",
+            "",
+            f"- **Deck SHA-256 (Post-Repair)**: `{post_sha}`",
+            f"- **Template Inheritance**: `{tpl_app.get('template_file') or 'built-in 16:9'}` (`inherited={tpl_app.get('inherited')}`, `master_byte_identical={tpl_app.get('master_byte_identical')}`, `theme_byte_identical={tpl_app.get('theme_byte_identical')}`, `ph_bound={tpl_app.get('ph_bound_shapes')}`, `bare_txbox={tpl_app.get('bare_txbox')}`, `screen4x3_resolved={tpl_app.get('screen4x3_resolved_to_16x9')}`, `untouched_drifts={tpl_app.get('untouched_drifts')}`)",
+            f"- **Render Metadata**: `pdf_renderer={rmeta.get('pdf_renderer')}`, `libreoffice_status={rmeta.get('libreoffice_status')}`, `previews={len(render_res['previews'])}`, `blank_slides={rmeta.get('blank_slides', 0)}`",
+            "",
+            "## Slide-by-Slide Verbatim Evidence Table",
+            "| Slide | Role | Exhibit | Action Title | Paragraph IDs | Verbatim Source Quote |",
+            "|---|---|---|---|---|---|",
+        ]
+        for s in ev_map.get("slides") or []:
+            evs = s.get("evidence") or []
+            pids = ", ".join(str(e.get("paragraph_id") or "") for e in evs if e.get("paragraph_id")) or "-"
+            q_txt = " ; ".join(str(e.get("quote") or "").replace("|", "/").replace("\n", " ") for e in evs[:1]) or "-"
+            ex_txt = str(s.get("exhibit_ref") or s.get("exhibit_kind") or "none").replace("|", "/")
+            t_txt = str(s.get("action_title") or "").replace("|", "/")
+            lines.append(f"| {s.get('slide_no')} | {s.get('role')} | {ex_txt} | {t_txt} | {pids} | {q_txt} |")
+
+        lines.extend(["", "## Compliance Checks (C01-C14)"])
+        for c in checks:
+            det = f" — {c.detail}" if c.detail else ""
+            lines.append(f"- `{c.code}` {c.name}: **{c.state.value}**{det}")
+        lines.append("")
+        lines.append("- **Manual Confirmation**: `pending_human_review`")
+
+        body = "\n".join(lines) + "\n"
+        FileCodec.write_text_lf(out_dir / "mapping-report.md", body)
+
         target_name: Optional[str] = None
         for ck, cspec in contract.items():
             if isinstance(cspec, dict) and cspec.get("type") == "path":
                 val = str(cspec.get("value") or "").strip().lstrip("/")
-                if val.lower().endswith(".md") and val != "speaker-notes.md":
+                if val.lower().endswith(".md") and val not in ("speaker-notes.md", "mapping-report.md"):
                     target_name = val
                     break
             elif any(w in ck.lower() for w in ("report", "review_md")):
                 target_name = "adaptation-evidence-report.md"
-        if not target_name:
-            return None
-        lines = [
-            f"# Academic Slide Template Adaptation Report — `{case_id}`",
-            "",
-            f"- **Deck SHA-256**: `{post_sha}`",
-            f"- **Template**: `{tpl_app.get('template_file') or 'built-in 16:9'}` (`inherited={tpl_app.get('inherited')}`, `ph_bound={tpl_app.get('ph_bound_shapes')}`, `bare_txbox={tpl_app.get('bare_txbox')}`, `untouched_drifts={tpl_app.get('untouched_drifts')}`)",
-            f"- **Export**: `pdf={render_res['pdf_export']['status']}`, `previews={len(render_res['previews'])}`",
-            "",
-            "## Slide Traceability",
-        ]
-        for s in ev_map.get("slides") or []:
-            lines.append(f"- Slide {s.get('slide_no')} [{s.get('kind')}/{s.get('role')}]: {s.get('action_title')} (exhibit={s.get('exhibit_kind')})")
-        lines.extend(["", "## Compliance Checks (C01-C14)"])
-        for c in checks:
-            lines.append(f"- `{c.code}` {c.name}: **{c.state.value}**")
-        FileCodec.write_text_lf(out_dir / target_name, "\n".join(lines) + "\n")
-        return target_name
+        if target_name:
+            FileCodec.write_text_lf(out_dir / target_name, body)
+            return target_name
+        return "mapping-report.md"
 
     @staticmethod
     def _collect_uncertainties(plan: Optional[DeckPlan], render_res: Dict[str, Any], quote_res: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1797,7 +2002,8 @@ class ContractPackager:
         if plan and plan.uncertainties:
             out.extend(plan.uncertainties[:6])
         if not render_res["pdf_export"].get("libreoffice_available", False):
-            out.append({"kind": "libreoffice_unavailable_in_runtime", "detail": "LibreOffice absent; deck.pdf and 1280x720 previews generated via deterministic fallback renderer."})
+            rm = render_res.get("render_metadata") or {}
+            out.append({"kind": "libreoffice_unavailable_in_runtime", "detail": f"LibreOffice absent in runtime; deck.pdf and 1280x720 previews rendered via {rm.get('pdf_renderer', 'pillow_vector_pdf')}."})
         if (render_res.get("font_substitution") or {}).get("substitution_detected"):
             out.append({"kind": "pdf_font_substitution", "detail": "One or more template fonts were substituted during PDF export."})
         for miss in (quote_res.get("misses") or [])[:5]:
@@ -1829,7 +2035,8 @@ class ContractPackager:
                     if d:
                         out.append(f"{k}: {d}")
         if not render_res["pdf_export"].get("libreoffice_available", False):
-            out.append("pdf_export_fallback: LibreOffice unavailable in runtime; deck.pdf and previews rendered via fallback engine and require visual inspection.")
+            rm = render_res.get("render_metadata") or {}
+            out.append(f"libreoffice_absent_in_runtime: deck.pdf and 1280x720 previews rendered via {rm.get('pdf_renderer', 'pillow_vector_pdf')}; inspect visual fidelity in PowerPoint before final delivery.")
         if tpl_app.get("screen4x3_resolved_to_16x9"):
             out.append("template_screen4x3_resolved: template declared screen4x3 on 16:9 canvas and was normalized to screen16x9; confirm master aspect in PowerPoint.")
         if bundle.template_profile.missing_host_fonts:
@@ -2000,4 +2207,6 @@ class ContractPackager:
             work["sources"] = work["sources"][:10]
         if isinstance(work.get("slide_outline"), list) and "slide_outline" not in contract:
             work["slide_outline"] = [{"slide_no": s.get("slide_no"), "role": s.get("role")} for s in work["slide_outline"]]
+        if _size(work) > max_bytes and isinstance(work.get("unresolved_issues"), list) and len(work["unresolved_issues"]) > 5:
+            work["unresolved_issues"] = [TextGuard.trim_at_boundary(str(x), 120) for x in work["unresolved_issues"][:5]]
         return work

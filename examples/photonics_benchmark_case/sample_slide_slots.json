@@ -1,0 +1,41 @@
+{
+  "deck_title": "Ultralow-Loss Silicon-Nitride Microresonators via Multistep Reflow",
+  "subtitle": "10-Minute Photonics Conference Briefing | Illustrative Split-Turn Example",
+  "language": "en",
+  "audience": "photonics conference audience",
+  "duration_minutes": 10,
+  "summary": "Illustrative split-turn slot mapping covering 7 slides with 0.034 dB/m propagation loss, 39.2 million intrinsic Q, 94.6% chip yield, and explicit wafer-scale limits.",
+  "unresolved_issues": [
+    "Wafer-scale uniformity beyond 150 mm substrates and bend radii below 115 um remain unverified."
+  ],
+  "slides": [
+    {
+      "slide_no": 1,
+      "role": "cover",
+      "layout_idx": 0,
+      "action_title": "Multistep Thermal Reflow Enables 0.034 dB/m Si3N4 Microresonators",
+      "subtitle": "10-Minute Photonics Conference Briefing | Illustrative Example",
+      "bullets": [],
+      "exhibit_kind": "none",
+      "exhibit_ref": null,
+      "figure_mode": null,
+      "paragraph_ids": ["P001"],
+      "verbatim_quote": "Ultralow-Loss Silicon-Nitride Microresonators via Multistep Thermal Reflow"
+    },
+    {
+      "slide_no": 2,
+      "role": "question",
+      "layout_idx": 1,
+      "action_title": "Dry-Etch Sidewall Roughness Caps Intrinsic Q Near 12.4 Million at 1550 nm",
+      "bullets": [
+        "Integrated photonic processors demand propagation losses below 0.10 dB/m.",
+        "Conventional dry-etch sidewall roughness restricts intrinsic Q near 12.4 million."
+      ],
+      "exhibit_kind": "none",
+      "exhibit_ref": null,
+      "figure_mode": null,
+      "paragraph_ids": ["P002"],
+      "verbatim_quote": "Integrated photonic processors require waveguide propagation losses below 0.10 dB/m, yet sidewall roughness from dry etching typically caps intrinsic quality factors near 12.4 million at 1550 nm."
+    }
+  ]
+}

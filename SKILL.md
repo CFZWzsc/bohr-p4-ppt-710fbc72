@@ -1,83 +1,84 @@
 ---
-name: academic-deck-adapter-v3
-description: Turn-1 deterministic academic slide template adapter for research manuscripts and existing presentations. Auto-discovers Harbor/Wenyon/CLI inputs, preserves .pptx/.potx masters and untouched slides, binds native placeholders, tables, unit-homogeneous charts, and aspect-locked figures, repairs 2D AABB/WCAG geometry, exports deck.pdf and 1280x720 previews, and commits a complete minified result.json immediately on Turn 1 with optional compact Turn-3 overlay refinement.
+name: academic-slide-split-adapter
+description: Four-stage split-turn academic slide adapter for papers, CSV tables, figures, and legacy decks. Extracts .pptx/.potx master/layout slots, chunked text, tables, and figure inventories on Turn 1; guides split authoring under 9.5 KB each; builds byte-identical master-inherited OOXML deck.pptx with native tables, single-unit bar charts, aspect-locked figures, PDF/PNG previews, mapping-report.md, and terminal result.json.
 ---
 
-# Academic Slide Template Adapter (Turn-1 Deterministic Workflow)
+# Academic Slide Template Adapter (Four-Stage Split-Turn Workflow)
 
-Convert scientific manuscripts, tables, figures, and optional starting decks into an editable, template-inheriting presentation package under `/app/output`. All execution rules are embedded here; do not browse `/skills` or inspect `scripts/`, `references/`, or `examples/` at runtime.
+Convert scientific manuscripts, tables, figures, and optional legacy drafts under `/input` into an editable, master-inheriting academic deck under `/app/output`. Never browse `/skills` or read `scripts/*.py`, `SUBMISSION.md`, `references/`, or `examples/`.
 
-## Hard Execution Rules
+## Hard Operating Rules & ZERO-INVENTION FIREWALL
 
-1. **Immediate Turn-1 Completion (Zero Pre-Checks)**: Your VERY FIRST tool call MUST be `adapt_deck_cli.py run-all --input /input --work /app/work --out /app/output` — do NOT call `list_dir`, `ls`, or `cat` before Turn 1 `run-all`. That single command auto-discovers `/input/case.json`, `/input/input.json`, Wenyon `environment/cases/C01/input.json`, or raw input directories, builds the complete presentation, exports `deck.pdf` and `1280x720` PNG previews, verifies C01-C14 checks, and writes the final minified `/app/output/result.json` immediately on Turn 1.
-2. **Never Write Full JSON Plans or Full Result Files Manually**: Never call `write_file` to author a large `slide_plan.json` or hand-edit `/app/output/result.json`. If you wish to polish wording after reviewing `/app/work/brief.md`, write at most one compact `/app/work/agent_overlay.json` (`<= 2,500 B`) and let `finalize --input /input --work /app/work --out /app/output --autofix` merge and re-verify everything safely.
-3. **Hard-Stop Discipline & Zero Exploratory / Post-Finalize Scripts**: Strictly forbid reading, grepping, or listing `/skills/weekly-skill/scripts/*.py`, `SUBMISSION.md`, `references/`, or `examples/`, and NEVER run pre-run or post-finalize `python3`, `zipfile`, `hashlib`, `ls`, `find`, `cat`, `head`, `grep`, or `list_dir` checks. Target total completion in `<= 5` turns.
-4. **Scientific & Template Fidelity**: Match the language of `task.md` and source materials (Chinese for Chinese tasks, English for English tasks). Never alter numeric precision, units, figure IDs, or verbatim quotes. Preserve external `.pptx`/`.potx` `slideMaster` and `theme1.xml` intact (`bare_txbox == 0`), keep untouched starting-deck slides byte-identical (`untouched_drifts == 0`), and keep text-only slides tagged `exhibit_kind="none"`.
+1. **Zero Pre-Flight Probing**: Your VERY FIRST tool call MUST run Stage 1 `extract` below. Never call `list_dir`, `ls`, `cat`, `head`, `find`, or `grep` before Turn 1.
+2. **Split Authoring (`<= 9,500 B` Each)**: Write `/app/work/p710_slide_slots.json` (Turn 3A) and `/app/work/p710_speaker_notes.md` (Turn 3B) in TWO separate `write_file` calls, keeping EACH strictly `<= 9,500 B`. Never hand-edit `/app/output/result.json`.
+3. **ZERO-INVENTION FIREWALL (CRITICAL)**:
+   - NEVER guess unstated visual plot types (e.g., J-V curves, curve knees, series resistance, 100h/200h breakpoints), unstated controls (identical encapsulation/backsheet/batch), or whether `±` means 1 SD vs SEM unless written verbatim in `P001..P0NN` or CSV! If absent from text, cite ONLY verbatim metrics/conditions (and state `"SD/SEM definition not specified in source"` if citing `±`).
+   - `chart_spec` ALWAYS renders a native grouped **bar chart** (`<c:barChart>`) — NEVER call it a line chart (`折线` / `line plot`).
+   - Verify every arithmetic delta before writing (e.g., `92.0 - 84.5 = +7.5`, not `+10.5`).
+   - Match exact case language (`zh`/`en`), write Assertion-Evidence titles with verbatim numbers, conserve 100% CSV columns, embed verified images (`figure_mode="embed_original"`), cite missing figures honestly (`figure_mode="cite_original"`, `images=[]`, disclosed in `unresolved_issues`), and copy COMPLETE verbatim sentences from `P001..P0NN`.
+4. **Immediate Natural Stop (`<= 8` Turns)**: When Stage 4 `build-finalize` prints `"stop_recommended": true` and `"next_action": "STOP_NOW_AND_RESPOND"`, **STOP ALL TOOL CALLS IMMEDIATELY** and output your concise final reply. Never run post-finalize `python3`, `zipfile`, `cat`, or `ls`.
 
-## Four-Turn Deterministic Protocol
+## Four-Stage Split-Turn Protocol
 
-### Turn 1 — Complete Standalone Build & Audit
+### Stage 1 (Turn 1) — Extraction (`status="partial"`)
 ```bash
-python3 -B /skills/weekly-skill/scripts/adapt_deck_cli.py run-all --input /input --work /app/work --out /app/output
+python3 -B /skills/weekly-skill/scripts/adapt_deck_cli.py extract --input /input --work /app/work --out /app/output
 ```
-Single-pass deterministic actions completed on Turn 1:
-- **4-Topology Input Discovery**: Automatically resolves `--case`/`--input`, `/input/case.json`, `/input/input.json`, Wenyon `environment/cases/C01/input.json`, or directory-only inputs (`task.md` + papers/images) with graceful 3-state handling (`rc=0`, zero host path leaks).
-- **Template & Corpus Analysis**: Profiles `.pptx`/`.potx` master/theme SHA-256, layout `<p:ph>` slots, `screen4x3` conflicts on 16:9 canvases, starting-deck untouched slides, PDF/MD/TXT/DOCX paragraphs (`[P###]`), CSV/TSV/XLSX/Markdown tables, and source/embedded figure pixel dimensions.
-- **Publication-Grade Deck Synthesis**: Composes a 6-7 slide arc (Cover, Motivation, Method, Quantitative Native `<a:tbl>` Table, Unit-Homogeneous Native `<c:chart>` or Aspect-Locked Visual Exhibit, Limitations/Recap) with `<= 4` concise bullets per slide, `<= 95` weighted words, zero mid-word truncation, strict `<p:ph>` binding (`bare_txbox == 0`), and natural non-echoing `speaker-notes.md`.
-- **Autofix, Render & Commit**: Applies 2D AABB repulsion (`aabb_overlaps == 0`), boundary clamping, 3-channel WCAG 2.1 `>= 4.5:1` contrast repair (body, tables, charts), `screen4x3` resolution, multi-tier `deck.pdf` + `1280x720` `previews/slide_NN.png` + SVG export, bit-exact `deck_sha256` sync across all JSON artifacts, minified `/app/output/result.json` (`<= 18,500 B`, `< 7,400 B` for path-object contracts, all `output_contract` keys satisfied, positive terminal status), and compact `/app/work/brief.md` (`<= 4,500 B`).
+Resolves `/input` (all 4 topologies), saves `/app/work/p710_run_state.json`, profiles `.pptx`/`.potx` `master_xml_sha256`, `theme_xml_sha256`, `<p:ph>` slots, and `screen4x3` conflicts, chunks text into `/app/work/p710_chunk_01.md` (`<= 6,000 B`), inventories tables and figures (flagging missing referenced figures), writes `/app/work/p710_master_spec.json` and `/app/work/p710_brief.md` (`<= 5,500 B`), and emits Turn-1 `/app/output/result.json` (`status="partial"`).
 
-### Turn 2 — Inspect Compact Turn-1 Brief
-Call `read_file` once on `/app/work/brief.md` (`<= 4,500 B`) to review the extracted exact numbers, template status, generated slide titles, and C01-C14 audit summary.
+### Stage 2 (Turn 2) — Read Extraction Brief
+Call `read_file` on `/app/work/p710_brief.md`. Read `/app/work/p710_chunk_01.md` ONLY if the brief states full paragraphs are chunked externally.
 
-### Turn 3 (Optional) — Compact Surgical Overlay (`<= 2,500 B`)
-Skip directly to Turn 4 if the Turn-1 slides already cover the paper narrative accurately. Otherwise call `write_file` once to create `/app/work/agent_overlay.json` (`<= 2,500 B`) with targeted refinements only:
+### Stage 3A (Turn 3) — Write Slide Slots JSON (`<= 9,500 B`)
+Call `write_file` ONCE -> `/app/work/p710_slide_slots.json` (`>= 6` slides, arc `cover -> question -> method -> table -> figure -> chart -> limit -> conclusion`):
 ```json
 {
-  "summary": "Optional concise executive summary grounded in verified metrics.",
-  "unresolved_issues": ["Optional open boundary or review item"],
-  "slide_edits": [
+  "deck_title": "Declarative deck title in case language",
+  "subtitle": "Talk duration, audience, and scope",
+  "language": "zh|en",
+  "audience": "Exact case audience",
+  "duration_minutes": 10,
+  "summary": "Concise summary grounded strictly in verified metrics and template inheritance.",
+  "unresolved_issues": ["Missing Fig. 1 file; template screen4x3 fix; stated study boundaries"],
+  "slides": [
     {
-      "slide_no": 2,
-      "action_title": "Refined declarative claim title (<= 108 EN / <= 54 ZH chars)",
-      "bullets": ["Up to 4 concise evidence-backed bullets with unrounded numbers"],
-      "exhibit_ref": "Optional verified Fig./Table reference",
-      "speaker_notes": "Spoken transition and Q&A emphasis without repeating visible bullets."
+      "slide_no": 1,
+      "role": "cover|question|method|result|limit|conclusion",
+      "layout_idx": 0,
+      "action_title": "Assertion-Evidence headline claim with exact verbatim numbers",
+      "bullets": ["Up to 4 concise quantitative bullets (empty on cover)"],
+      "exhibit_kind": "none|schematic_or_workflow|data_table|experimental_data",
+      "exhibit_ref": "Fig. 2 (fig2_xxx.png) | Table 1 (table1_xxx.csv) | Fig. 1 (cited; absent) | null",
+      "figure_mode": "embed_original|cite_original|redraw_from_data|null",
+      "images": ["Verified image filename only, else []"],
+      "table_csv": "CSV filename conserving 100% columns (omit on non-table slides)",
+      "chart_spec": {
+        "title": "Scientific bar-chart claim title (single Y-axis unit)",
+        "y_unit": "%",
+        "categories": ["Control", "Modified"],
+        "series": [{"name": "Metric", "unit": "%", "values": [29.4, 32.6]}]
+      },
+      "paragraph_ids": ["P002"],
+      "verbatim_quote": "Complete verbatim sentence copied exactly from P002."
     }
   ]
 }
 ```
+- **Text-only slides**: `exhibit_kind="none"`, `exhibit_ref=null`, `figure_mode=null`.
+- **Tables & bar charts**: bind `table_csv` for 100% CSV columns; plot single-unit series in `chart_spec` (`<c:barChart>`).
 
-### Turn 4 — Non-Destructive Finalization & Hard Stop
+### Stage 3B (Turn 4) — Write Conference Speaker Notes (`<= 9,500 B`)
+Call `write_file` ONCE -> `/app/work/p710_speaker_notes.md` with `## Slide 1` .. `## Slide N` headings calibrated to `duration_minutes`. Include spoken transitions, verbatim metric highlights, and Q&A grounded strictly in stated limitations — ZERO bullet copying, ZERO invented plot types or unstated controls!
+
+### Stage 4 (Turn 5) — Build, Repair, Render & Finalize (`status="answered"`)
 ```bash
-python3 -B /skills/weekly-skill/scripts/adapt_deck_cli.py finalize --input /input --work /app/work --out /app/output --autofix
+python3 -B /skills/weekly-skill/scripts/adapt_deck_cli.py build-finalize --input /input --work /app/work --out /app/output --autofix
 ```
-- Call `finalize` at most ONCE. If `/app/work/agent_overlay.json` is valid, `finalize` merges edits idempotently, rebuilds `deck.pptx`, re-runs OOXML/AABB/WCAG repair, regenerates `deck.pdf` and previews, and re-syncs bit-exact `deck_sha256` across all companion files and `/app/output/result.json`. If the overlay is absent, empty, or corrupt, Turn-1 deliverables stay completely intact (`rc=0`).
-- **HARD STOP**: The moment `finalize` prints `"ok": true`, `"stop_recommended": true`, `"next_action": "STOP_NOW_AND_RESPOND"`, **STOP ALL TOOL CALLS IMMEDIATELY** and output your concise final text reply. **NEVER run post-finalize `python3`, `zipfile`, `hashlib`, `cat`, `ls`, or `grep` checks** — `finalize` already verified C01-C14, master/theme SHA-256, `deck_sha256` sync, and contract keys!
+Clones `.pptx`/`.potx` `slideMaster` & `theme1.xml` byte-identically, resolves `screen4x3`, binds `<p:ph>` slots (`bare_txbox=0`), repairs 2D AABB overlaps & 3-channel WCAG `>= 4.5:1`, embeds native 100%-column `<a:tbl>`, single-unit `<c:barChart>`, aspect-locked `<p:pic>`, and `<p:notes>`, exports `deck.pdf` + `1280x720` previews + SVGs + `speaker-notes.md` + `mapping-report.md` + synced JSONs, and commits terminal `/app/output/result.json` (`status="answered"`). **STOP IMMEDIATELY on `STOP_NOW_AND_RESPOND`.**
 
-## Deliverable Map & C01-C14 Gates
+## Deliverables & Degradation Boundaries
 
-| Output Artifact | Verification Scope |
-|---|---|
-| `/app/output/deck.pptx` | Editable OOXML: `<p:ph>` bound (`bare_txbox=0`), master/theme preserved, `aabb_overlaps=0`, WCAG `>= 4.5:1`, native `<a:tbl>` & unit-homogeneous `<c:chart>`, `untouched_drifts=0` |
-| `/app/output/deck.pdf` + `previews/slide_NN.png` | Multi-tier render (LibreOffice + PyMuPDF/pdftoppm -> Pillow 1280x720 + PDF -> stdlib PDF/PNG); matching page counts, non-blank pixels, honest `libreoffice_status` |
-| `/app/output/format-spec.json` + `template-application.json` | Measured typography ladder (`title >= 20 pt`, `body/table >= 13 pt`), `slides_layout_trace`, `screen4x3` resolution flags, bit-exact `deck_sha256` |
-| `/app/output/slide-evidence-map.json` + `speaker-notes.md` | Verbatim source quotes (`C10`), clean `exhibit_kind="none"` on text-only slides, physically isolated non-echoing speaker notes (`C03`) |
-| `/app/output/slide-export-checks.json` + `result.json` | C01-C14 scorecard, `unresolved_issues` as `list[str]`, `sources` including image filenames, all `output_contract` keys satisfied, `pending_human_review` |
-
-## Supported Inputs & Contract Adaptation
-
-| Input Category | Auto-Discovery & Handling |
-|---|---|
-| Case & Task Specs | `/input/case.json`, `/input/input.json`, `environment/cases/C01/input.json`, `--case`/`--input`, `task.md`, `prompt.md`, `instructions.md` |
-| Templates & Drafts | `.pptx` and `.potx` (in-memory content-type normalization, `screen4x3` resolution, `untouched_slide_indices` byte-level preservation) |
-| Manuscripts & Tables | `.pdf` (PyMuPDF/pypdf/pdftotext/stdlib), `.md`, `.txt`, `.tex`, `.docx`, `.csv`, `.tsv`, `.xlsx`, Markdown tables, inline JSON text |
-| Scientific Figures | `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg` plus figures extracted from PDFs and starting decks, embedded with aspect-ratio lock (`<= 4%` drift) |
-| Contract Formats | Path-object contracts (`< 7,400 B`), flat/envelope contracts (`<= 18,500 B`), custom `status` enums (`answered`/`success`), Markdown report paths |
-
-## Degradation & Edge-Case Handling
-
-- **No External Template**: Uses built-in 16:9 OOXML master with genuine `<p:ph>` placeholders and records `layout_source="built_in_layout"`.
-- **LibreOffice Unavailable**: Transparently logs `libreoffice_status="unavailable_in_runtime"` while producing real multi-page `deck.pdf` and `1280x720` previews via the fallback renderer; never fabricates LibreOffice success.
-- **Missing, Empty, or Corrupt Inputs**: Exits cleanly with code `0`, writes schema-valid `result.json` (`insufficient_evidence` or `input_error`) with zero fabricated scientific values and zero host path leaks.
-- **Missing Optional Python Libraries**: Automatically degrades to pure-stdlib PresentationML zip builder, PNG encoder, and PDF 1.4 emitter without crashing.
-- **Runtime Budget & Self-Check**: Reference budget is 64 requests / 900 s / 16,384 tokens per response (completes in 2-4 turns). Verify locally via `python3 -B /skills/weekly-skill/scripts/adapt_deck_cli.py --selftest` or `python3 -B /skills/weekly-skill/scripts/run_skill_safe.py`.
+- **Outputs**: `deck.pptx`, `deck.pdf`, `previews/slide_NN.png`, `slides/slide-NN.svg`, `speaker-notes.md`, `mapping-report.md` (+ contract `.md` report), `format-spec.json`, `template-application.json`, `slide-evidence-map.json`, `slide-export-checks.json`, `result.json` (`manual_confirmation="pending_human_review"`).
+- **LibreOffice Absent**: Logs `libreoffice_status="unavailable_in_runtime"` and `render_metadata.pdf_renderer="pillow_vector_pdf"` (or `stdlib_vector_pdf`) while delivering verified multi-page `deck.pdf` and `1280x720` previews.
+- **Untouched / Degraded Inputs**: Preserves explicit `untouched_slide_indices` (`untouched_drifts=0`); exits `rc=0` on missing/empty/corrupt inputs with zero fabricated values or host paths.
+- **Self-Test**: `python3 -B /skills/weekly-skill/scripts/adapt_deck_cli.py --selftest`.

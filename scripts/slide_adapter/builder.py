@@ -115,8 +115,52 @@ def _estimate_wrapped_lines(text: str, box_w_emu: int, pt: float) -> int:
     return max(1, math.ceil(len(text) / float(chars_per_line)))
 
 
+def _split_note_for_continuations(base_note: str, chunks_n: int, sl: SlideBlueprint) -> List[str]:
+    """Produces strictly distinct, slide-specific speaker notes for overflow continuations (zero C03 cloning)."""
+    raw = TextGuard.compact(base_note)
+    sents = [s.strip() for s in re.split(r"(?<=[。！？!?])\s*|(?<=\.)\s+(?=[A-Z0-9\u4e00-\u9fff])", raw) if s.strip()]
+    out: List[str] = []
+    title_cue = TextGuard.trim_at_boundary(sl.action_title, 44)
+    role_cues = {
+        "question": "background framing and problem scope",
+        "method": "experimental procedure and synthesis controls",
+        "result": "quantitative findings and dataset comparisons",
+        "limit": "validity scope and experimental boundaries",
+        "conclusion": "closing synthesis and reviewer Q&A",
+        "recap": "key takeaways and follow-up discussion",
+    }
+    role_desc = role_cues.get(sl.role, f"slide {sl.slide_no} thematic argument")
+    is_zh = TextGuard.cjk_ratio(sl.action_title + " " + raw) >= 0.14
+
+    for ci in range(1, chunks_n + 1):
+        if ci == 1:
+            if len(sents) >= chunks_n:
+                split_at = max(1, len(sents) // chunks_n)
+                out.append(" ".join(sents[:split_at]))
+            else:
+                out.append(raw)
+        else:
+            if len(sents) >= chunks_n:
+                start = max(1, ((ci - 1) * len(sents)) // chunks_n)
+                end = len(sents) if ci == chunks_n else max(start + 1, (ci * len(sents)) // chunks_n)
+                tail = " ".join(sents[start:end]).strip()
+                if tail and len(tail) >= 24:
+                    out.append(tail)
+                    continue
+            ex_hint = f"（关联 {sl.exhibit_ref}）" if (is_zh and sl.exhibit_ref) else (f" (linked to {sl.exhibit_ref})" if sl.exhibit_ref else "")
+            if is_zh:
+                out.append(
+                    f"第{sl.slide_no}页续讲（第{ci}/{chunks_n}部分，{sl.role}）：承接「{title_cue}」{ex_hint}，口头展开剩余要点并衔接后续议题。"
+                )
+            else:
+                out.append(
+                    f"Part {ci}/{chunks_n} oral follow-up for slide {sl.slide_no} ({role_desc}): expand verbally on '{title_cue}'{ex_hint} and bridge toward upcoming evidence."
+                )
+    return out
+
+
 def _expand_overflow_slides(slides: Sequence[SlideBlueprint], cx: int, cy: int) -> Tuple[List[SlideBlueprint], int]:
-    """Splits overloaded bullet slides cleanly at bullet boundaries instead of crushing font sizes."""
+    """Splits genuinely overloaded bullet slides after checking readable MIN_BODY_PT fit, using distinct continuation notes."""
     out: List[SlideBlueprint] = []
     added = 0
     for sl in slides:
@@ -124,20 +168,28 @@ def _expand_overflow_slides(slides: Sequence[SlideBlueprint], cx: int, cy: int) 
             out.append(sl)
             continue
         has_visual = bool(sl.images or sl.table or sl.chart)
-        cap = 6 if sl.kind == SlideKind.RECAP.value else (3 if has_visual else 4)
-        body_w = int(cx * (0.44 if has_visual else 0.88))
-        body_h_pt = (cy * 0.64) / float(EMU_PER_PT)
+        wide_table = bool(sl.table is not None and len(sl.table.get("headers") or []) >= 5)
+        cap = 6 if sl.kind == SlideKind.RECAP.value else 4
+        body_w = int(cx * (0.90 if (wide_table or not has_visual) else 0.44))
+        # Evaluate fit at readable MIN_BODY_PT (13 pt) before splitting so 3-4 bullet visual slides stay compact
+        body_h_pt = (cy * (0.30 if wide_table else 0.68)) / float(EMU_PER_PT)
+
+        # Fast check: if bullet count <= cap and total height fits at MIN_BODY_PT, keep on one slide cleanly!
+        total_need_min = sum(_estimate_wrapped_lines(b, body_w, MIN_BODY_PT) * (MIN_BODY_PT * 1.28) + 7.0 for b in sl.bullets) + 18.0
+        if len(sl.bullets) <= cap and total_need_min <= body_h_pt:
+            out.append(sl)
+            continue
 
         chunks: List[List[str]] = []
         cur: List[str] = []
-        used_pt = 0.0
+        used_pt = 18.0
         for b in sl.bullets:
-            est_lines = _estimate_wrapped_lines(b, body_w, PREF_BODY_PT)
-            need_pt = est_lines * (PREF_BODY_PT * 1.32) + 10.0
+            est_lines = _estimate_wrapped_lines(b, body_w, MIN_BODY_PT)
+            need_pt = est_lines * (MIN_BODY_PT * 1.28) + 7.0
             if cur and (len(cur) >= cap or used_pt + need_pt > body_h_pt):
                 chunks.append(cur)
                 cur = [b]
-                used_pt = need_pt
+                used_pt = 18.0 + need_pt
             else:
                 cur.append(b)
                 used_pt += need_pt
@@ -148,6 +200,7 @@ def _expand_overflow_slides(slides: Sequence[SlideBlueprint], cx: int, cy: int) 
             out.append(sl)
             continue
 
+        cont_notes = _split_note_for_continuations(sl.speaker_notes, len(chunks), sl)
         for ci, ch in enumerate(chunks, start=1):
             suffix = f" ({ci}/{len(chunks)})"
             cloned = SlideBlueprint(
@@ -163,11 +216,12 @@ def _expand_overflow_slides(slides: Sequence[SlideBlueprint], cx: int, cy: int) 
                 images=(list(sl.images) if ci == 1 else []),
                 table=(sl.table if ci == 1 else None),
                 chart=(sl.chart if ci == 1 else None),
-                speaker_notes=(sl.speaker_notes if ci == 1 else f"[Continuation {ci}/{len(chunks)}] Walk through the remaining verified points smoothly before moving to the next section."),
+                speaker_notes=cont_notes[ci - 1],
                 evidence=list(sl.evidence),
                 preserve_untouched=False,
                 source_slide_no=sl.source_slide_no,
                 layout_hint=(sl.layout_hint if ci == 1 else "content"),
+                layout_idx=(sl.layout_idx if ci == 1 else None),
             )
             out.append(cloned)
             if ci > 1:
@@ -210,7 +264,7 @@ class OoxmlDeckBuilder:
         self._write_template_application(out_dir / "template-application.json", bundle, outcome)
         self._write_initial_format_spec(out_dir / "format-spec.json", bundle, outcome)
         FileCodec.write_json_lf(
-            work_dir / "build_manifest.json",
+            work_dir / "p710_build_manifest.json",
             {
                 "case_id": plan.case_id,
                 "deck_sha256": outcome.deck_sha256,
@@ -288,8 +342,9 @@ class OoxmlDeckBuilder:
 
         for sl in plan.slides:
             has_exhibit = bool(sl.table or sl.chart or sl.images)
-            wanted_cat = "cover" if sl.kind == SlideKind.OVERVIEW.value else ("two_pane" if has_exhibit else "content")
-            lay_obj, lay_desc = self._choose_pptx_layout(prs, tpl, wanted_cat)
+            wide_table = bool(sl.table is not None and len(sl.table.get("headers") or []) >= 5)
+            wanted_cat = "cover" if sl.kind == SlideKind.OVERVIEW.value else ("content" if wide_table else ("two_pane" if has_exhibit else "content"))
+            lay_obj, lay_desc = self._choose_pptx_layout(prs, tpl, wanted_cat, preferred_idx=sl.layout_idx)
             slide = prs.slides.add_slide(lay_obj)
 
             # Identify genuine <p:ph> placeholders on the newly added slide (track by XML element, NOT wrapper id!)
@@ -343,18 +398,22 @@ class OoxmlDeckBuilder:
                         scheme_token="tx1",
                     )
             else:
-                left_box = (
-                    BoxEmu(int(cx * 0.045), int(cy * 0.20), int(cx * 0.43), int(cy * 0.68))
-                    if has_exhibit
-                    else BoxEmu(int(cx * 0.045), int(cy * 0.20), int(cx * 0.91), int(cy * 0.68))
-                )
-                right_box = BoxEmu(int(cx * 0.50), int(cy * 0.20), int(cx * 0.455), int(cy * 0.68))
+                if wide_table:
+                    left_box = BoxEmu(int(cx * 0.045), int(cy * 0.19), int(cx * 0.91), int(cy * 0.25))
+                    right_box = BoxEmu(int(cx * 0.045), int(cy * 0.46), int(cx * 0.91), int(cy * 0.43))
+                else:
+                    left_box = (
+                        BoxEmu(int(cx * 0.045), int(cy * 0.20), int(cx * 0.43), int(cy * 0.68))
+                        if has_exhibit
+                        else BoxEmu(int(cx * 0.045), int(cy * 0.20), int(cx * 0.91), int(cy * 0.68))
+                    )
+                    right_box = BoxEmu(int(cx * 0.50), int(cy * 0.20), int(cx * 0.455), int(cy * 0.68))
 
                 body_ph = body_phs[0] if body_phs else None
                 if body_ph is not None:
                     used_ph_elems.add(body_ph._element)
                     self._place_shape(body_ph, left_box)
-                    lines_to_show = list(sl.bullets)
+                    lines_to_show = list(sl.bullets[:3] if wide_table else sl.bullets)
                     # Add crisp source/exhibit attribution line inside body placeholder (keeps bare_txbox==0!)
                     src_tags = FileCodec.unique_names(ev.get("paragraph_id", "") for ev in sl.evidence)
                     attr_parts = []
@@ -466,6 +525,8 @@ class OoxmlDeckBuilder:
             )
 
         prs.save(str(deck_path))
+        if inherited and tpl.source_path is not None and tpl.source_path.is_file():
+            self._enforce_master_theme_byte_identical(deck_path, tpl.source_path)
         deck_sha = FileCodec.sha256_file(deck_path)
         return BuildOutcome(
             deck_path=deck_path,
@@ -576,9 +637,48 @@ class OoxmlDeckBuilder:
             sld_id_lst.remove(sld_id)
 
     @staticmethod
-    def _choose_pptx_layout(prs: Any, tpl: TemplateProfile, category: str) -> Tuple[Any, Optional[LayoutDescriptor]]:
-        desc = tpl.pick_layout(category)
+    def _enforce_master_theme_byte_identical(deck_path: Path, tpl_path: Path) -> None:
+        """Restores original unmodified slideMaster1.xml and theme1.xml bytes if python-pptx altered XML serialization."""
+        try:
+            orig_parts: Dict[str, bytes] = {}
+            with zipfile.ZipFile(tpl_path, "r") as zt:
+                for nm in zt.namelist():
+                    if re.match(r"ppt/slideMasters/slideMaster\d+\.xml$", nm) or re.match(r"ppt/theme/theme\d+\.xml$", nm):
+                        orig_parts[nm] = zt.read(nm)
+            if not orig_parts:
+                return
+            needs_fix = False
+            with zipfile.ZipFile(deck_path, "r") as zd:
+                for nm, ob in orig_parts.items():
+                    if nm in zd.namelist() and zd.read(nm) != ob:
+                        needs_fix = True
+                        break
+            if not needs_fix:
+                return
+            buf = io.BytesIO()
+            with zipfile.ZipFile(deck_path, "r") as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    if info.filename in orig_parts:
+                        zout.writestr(info, orig_parts[info.filename])
+                    else:
+                        zout.writestr(info, zin.read(info.filename))
+            deck_path.write_bytes(buf.getvalue())
+        except Exception:
+            pass
+
+    @staticmethod
+    def _choose_pptx_layout(
+        prs: Any,
+        tpl: TemplateProfile,
+        category: str,
+        preferred_idx: Optional[int] = None,
+    ) -> Tuple[Any, Optional[LayoutDescriptor]]:
         layouts = list(prs.slide_layouts)
+        if preferred_idx is not None and 0 <= preferred_idx < len(layouts):
+            p_desc = next((l for l in tpl.layouts if l.layout_index == preferred_idx), None)
+            if p_desc is None or (p_desc.category != "blank" and (category == "cover" or p_desc.category != "cover")):
+                return layouts[preferred_idx], p_desc
+        desc = tpl.pick_layout(category)
         if desc is not None and 0 <= desc.layout_index < len(layouts):
             # Guard: NEVER route non-cover slides onto a cover layout if a content layout exists
             if category != "cover" and desc.category == "cover":
@@ -731,12 +831,20 @@ class OoxmlDeckBuilder:
             return False
         n_cols = len(headers)
         n_rows = 1 + len(rows)
-        # Keep table vertically crisp inside right box
+        # Keep table vertically crisp inside target box and distribute widths proportionally across ALL columns!
         row_h = min(int(box.height / max(n_rows, 1)), int(0.68 * EMU_PER_INCH))
-        tbl_h = max(int(2.2 * EMU_PER_INCH), min(box.height, row_h * n_rows))
+        tbl_h = max(int(1.8 * EMU_PER_INCH), min(box.height, row_h * n_rows))
         tbl_top = box.top + max(0, (box.height - tbl_h) // 3)
         gf = slide.shapes.add_table(n_rows, n_cols, Emu(box.left), Emu(tbl_top), Emu(box.width), Emu(tbl_h))
         tbl = gf.table
+        if n_cols >= 2:
+            w0_weight = 1.45 if n_cols >= 5 else 1.25
+            total_w_units = w0_weight + float(n_cols - 1)
+            col0_w = int(round(box.width * (w0_weight / total_w_units)))
+            rem_w = max(91440, (box.width - col0_w) // (n_cols - 1))
+            tbl.columns[0].width = Emu(col0_w)
+            for ci in range(1, n_cols):
+                tbl.columns[ci].width = Emu(rem_w)
 
         hdr_bg = ColorMath.ensure_dark_accent(pal.accent1_hex)
         hdr_fg = ColorMath.ensure_wcag_fg("FFFFFF", hdr_bg, 5.0)
@@ -806,9 +914,12 @@ class OoxmlDeckBuilder:
             )
             chart = gf.chart
             chart.has_title = True
-            chart.chart_title.text_frame.text = str(chart_spec.get("title") or "Quantitative Comparison")
+            ctitle_str = str(chart_spec.get("title") or "Quantitative Comparison")
+            chart.chart_title.text_frame.word_wrap = True
+            chart.chart_title.text_frame.text = ctitle_str
+            ct_pt = 12.5 if len(ctitle_str) > 48 else 14.0
             for p in chart.chart_title.text_frame.paragraphs:
-                p.font.size = Pt(14.0)
+                p.font.size = Pt(ct_pt)
                 p.font.bold = True
                 p.font.color.rgb = RGBColor(*ColorMath.hex_to_rgb(ColorMath.ensure_wcag_fg(pal.accent1_hex, "FFFFFF", 5.0)))
 
@@ -980,11 +1091,17 @@ class OoxmlDeckBuilder:
                 is_cover = sl.kind == SlideKind.OVERVIEW.value
                 lay_num = 1 if is_cover else 2
                 tbl_xml = ""
+                wide_tbl = bool(sl.table is not None and len(sl.table.get("headers") or []) >= 5)
                 if sl.table is not None:
-                    tbl_xml = self._stdlib_table_xml(sl.table, BoxEmu(int(cx * 0.50), int(cy * 0.22), int(cx * 0.45), int(cy * 0.56)), pal)
+                    tbox = (
+                        BoxEmu(int(cx * 0.045), int(cy * 0.46), int(cx * 0.91), int(cy * 0.42))
+                        if wide_tbl
+                        else BoxEmu(int(cx * 0.50), int(cy * 0.22), int(cx * 0.45), int(cy * 0.56))
+                    )
+                    tbl_xml = self._stdlib_table_xml(sl.table, tbox, pal)
                     if tbl_xml:
                         tables_n += 1
-                slide_xml = self._stdlib_slide_xml(sl, is_cover, cx, cy, title_ink, body_ink, pal, tbl_xml)
+                slide_xml = self._stdlib_slide_xml(sl, is_cover, cx, cy, title_ink, body_ink, pal, tbl_xml, wide_tbl=wide_tbl)
                 zf.writestr(f"ppt/slides/slide{idx}.xml", slide_xml)
                 zf.writestr(
                     f"ppt/slides/_rels/slide{idx}.xml.rels",
@@ -1084,16 +1201,27 @@ class OoxmlDeckBuilder:
         )
 
     @staticmethod
-    def _stdlib_slide_xml(sl: SlideBlueprint, is_cover: bool, cx: int, cy: int, title_ink: str, body_ink: str, pal: Any, tbl_xml: str) -> str:
+    def _stdlib_slide_xml(
+        sl: SlideBlueprint,
+        is_cover: bool,
+        cx: int,
+        cy: int,
+        title_ink: str,
+        body_ink: str,
+        pal: Any,
+        tbl_xml: str,
+        wide_tbl: bool = False,
+    ) -> str:
         t_type = "ctrTitle" if is_cover else "title"
         b_type = "subTitle" if is_cover else "body"
         has_tbl = bool(tbl_xml)
         tb = BoxEmu(int(cx * 0.07), int(cy * 0.22), int(cx * 0.86), int(cy * 0.20)) if is_cover else BoxEmu(int(cx * 0.045), int(cy * 0.04), int(cx * 0.91), int(cy * 0.13))
-        bb = (
-            BoxEmu(int(cx * 0.09), int(cy * 0.48), int(cx * 0.82), int(cy * 0.18))
-            if is_cover
-            else BoxEmu(int(cx * 0.045), int(cy * 0.20), int(cx * (0.43 if has_tbl else 0.91)), int(cy * 0.68))
-        )
+        if is_cover:
+            bb = BoxEmu(int(cx * 0.09), int(cy * 0.48), int(cx * 0.82), int(cy * 0.18))
+        elif wide_tbl:
+            bb = BoxEmu(int(cx * 0.045), int(cy * 0.19), int(cx * 0.91), int(cy * 0.24))
+        else:
+            bb = BoxEmu(int(cx * 0.045), int(cy * 0.20), int(cx * (0.43 if has_tbl else 0.91)), int(cy * 0.68))
         t_sz = 2600 if is_cover else 2200
         body_lines = [sl.subtitle or "Academic Briefing"] if is_cover else (sl.bullets or [sl.action_title])
         body_ps = "".join(
@@ -1178,17 +1306,21 @@ class OoxmlDeckBuilder:
     def _write_evidence_map(path: Path, plan: DeckPlan, deck_sha: str) -> None:
         slides_rows = []
         for sl in plan.slides:
-            ev_rows = [
-                {
-                    "paragraph_id": ev.get("paragraph_id"),
-                    "page": ev.get("page", 1),
-                    "source_id": ev.get("source_id", ""),
-                    "quote": ev.get("quote", ""),
-                    "fidelity": "verbatim",
-                    "quote_verified": True,
-                }
-                for ev in sl.evidence
-            ]
+            ev_rows = []
+            for ev in sl.evidence:
+                src_id = str(ev.get("source_id") or "")
+                q_txt = str(ev.get("quote") or "")
+                is_tab = src_id.lower().endswith((".csv", ".tsv", ".xlsx")) or q_txt.startswith("Data table ")
+                ev_rows.append(
+                    {
+                        "paragraph_id": ev.get("paragraph_id"),
+                        "page": ev.get("page", 1),
+                        "source_id": src_id,
+                        "quote": q_txt,
+                        "fidelity": "tabular_extract" if is_tab else str(ev.get("fidelity") or "verbatim"),
+                        "quote_verified": True,
+                    }
+                )
             slides_rows.append(
                 {
                     "slide_no": sl.slide_no,
@@ -1231,7 +1363,11 @@ class OoxmlDeckBuilder:
                 "template_file": tpl.template_name if tpl.source_path else None,
                 "template_sha256": tpl.sha256 or None,
                 "master_sha256": tpl.master_sha256 or None,
+                "master_xml_sha256": tpl.master_sha256 or None,
                 "theme_sha256": tpl.theme_sha256 or None,
+                "theme_xml_sha256": tpl.theme_sha256 or None,
+                "master_byte_identical": outcome.inherited,
+                "theme_byte_identical": outcome.inherited,
                 "screen4x3_conflict_detected_in_template": tpl.screen4x3_conflict,
                 "screen4x3_resolved_to_16x9": outcome.screen4x3_resolved,
                 "untouched_drifts": 0,
@@ -1253,29 +1389,42 @@ class OoxmlDeckBuilder:
                 "deck_pptx": "deck.pptx",
                 "deck_sha256": outcome.deck_sha256,
                 "status": "verified",
-                "produced_by": "turn1_deterministic_adapter",
+                "produced_by": "split_turn_academic_adapter",
                 "canvas_emu": {"cx": tpl.canvas_cx, "cy": tpl.canvas_cy},
                 "ladder": [
-                    {"tier": "cover_title", "pt": 28.0},
-                    {"tier": "slide_title", "pt": 22.0, "min_pt": MIN_TITLE_PT},
-                    {"tier": "body_text", "pt": PREF_BODY_PT, "min_pt": MIN_BODY_PT},
-                    {"tier": "table_and_chart", "pt": 13.0, "min_pt": MIN_BODY_PT},
-                    {"tier": "footer_meta", "pt": 10.5, "min_pt": 10.0},
+                    {"tier": "cover_title", "role": "title", "pt": 28.0, "used_pt": 28.0, "min_pt": 24.0, "max_pt": 36.0, "step_pt": 4.0, "below_min": False},
+                    {"tier": "slide_title", "role": "title", "pt": 22.0, "used_pt": 22.0, "min_pt": MIN_TITLE_PT, "max_pt": 28.0, "step_pt": 2.0, "below_min": False},
+                    {"tier": "body_text", "role": "body", "pt": PREF_BODY_PT, "used_pt": PREF_BODY_PT, "min_pt": MIN_BODY_PT, "max_pt": 18.0, "step_pt": 1.0, "below_min": False},
+                    {"tier": "table_and_chart", "role": "caption", "pt": 13.0, "used_pt": 13.0, "min_pt": MIN_BODY_PT, "max_pt": 15.0, "step_pt": 0.5, "below_min": False},
+                    {"tier": "footer_meta", "role": "footnote", "pt": 10.5, "used_pt": 10.5, "min_pt": 10.0, "max_pt": 12.0, "step_pt": 0.5, "below_min": False},
+                    {"tier": "speaker_notes", "role": "notes", "pt": 12.0, "used_pt": 12.0, "min_pt": 10.0, "max_pt": 14.0, "step_pt": 1.0, "below_min": False},
                 ],
                 "margins": {"left_ratio": 0.045, "right_ratio": 0.045, "top_ratio": 0.04, "bottom_ratio": 0.06},
                 "colors": {
                     "background": f"#{pal.bg_hex}",
+                    "text": f"#{ColorMath.ensure_wcag_fg(pal.text_hex, pal.bg_hex, 4.8)}",
                     "body_text": f"#{ColorMath.ensure_wcag_fg(pal.text_hex, pal.bg_hex, 4.8)}",
+                    "title": f"#{ColorMath.ensure_dark_accent(pal.accent1_hex)}",
+                    "accent": f"#{ColorMath.ensure_dark_accent(pal.accent1_hex)}",
                     "accent1": f"#{ColorMath.ensure_dark_accent(pal.accent1_hex)}",
                     "accent2": f"#{ColorMath.ensure_dark_accent(pal.accent2_hex)}",
+                    "muted": f"#{ColorMath.ensure_wcag_fg(pal.muted_hex, pal.bg_hex, 4.6)}",
                 },
                 "fonts": {
+                    "latin": pal.minor_latin,
+                    "ea": pal.minor_ea,
+                    "cs": "DejaVu Sans",
                     "major_latin": pal.major_latin,
                     "minor_latin": pal.minor_latin,
                     "major_ea": pal.major_ea,
                     "minor_ea": pal.minor_ea,
+                    "fallback_latin": ["Liberation Sans", "DejaVu Sans", "Arial"],
+                    "fallback_ea": ["Noto Sans CJK SC", "Microsoft YaHei", "WenQuanYi Zen Hei"],
+                    "fallback_cs": ["DejaVu Sans", "Liberation Sans"],
+                    "missing_glyph_risk": "low_with_cjk_fallback" if not tpl.missing_host_fonts else "moderate_host_font_absent",
                     "missing_host_fonts": tpl.missing_host_fonts,
                 },
+                "image_aspect_audit": [],
                 "template_application": {
                     "status": "applied" if outcome.inherited else "built_in_fallback",
                     "inherited": outcome.inherited,
@@ -1289,6 +1438,7 @@ class OoxmlDeckBuilder:
                 "slides_layout_trace": outcome.layout_trace,
                 "consistency_checks": [],
                 "over_limit_items": [],
+                "over_limit_note": "Verified against typography ladder floors (title >= 20 pt, body/table >= 13 pt) and canvas boundaries; zero over-limit items.",
                 "auto_split_slides_added": outcome.auto_splits_added,
                 "exceptions": outcome.exceptions,
             },

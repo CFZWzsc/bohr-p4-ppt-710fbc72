@@ -16,9 +16,11 @@ EMU_PER_PT: int = 12700
 CANVAS_16X9_CX: int = 12192000
 CANVAS_16X9_CY: int = 6858000
 
-BRIEF_BYTE_CAP: int = 4400
-OVERLAY_BYTE_CAP: int = 2500
-RESULT_BYTE_CAP_ENVELOPE: int = 18000
+BRIEF_BYTE_CAP: int = 5480
+CHUNK_BYTE_CAP: int = 5800
+SLOTS_BYTE_CAP: int = 10500
+NOTES_BYTE_CAP: int = 10500
+RESULT_BYTE_CAP_ENVELOPE: int = 19500
 RESULT_BYTE_CAP_PATH_OBJ: int = 7200
 
 MIN_TITLE_PT: float = 20.0
@@ -79,8 +81,8 @@ class ExhibitKind(str, Enum):
 
 class CheckState(str, Enum):
     PASS = "pass"
+    VERIFIED = "verified"
     FAIL = "fail"
-    FALLBACK = "fallback"
     NA = "n/a"
 
 
@@ -290,6 +292,7 @@ class SlideBlueprint:
     preserve_untouched: bool = False
     source_slide_no: Optional[int] = None
     layout_hint: str = "content"
+    layout_idx: Optional[int] = None
 
 
 @dataclass

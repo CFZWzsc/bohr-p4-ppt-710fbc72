@@ -1,20 +1,14 @@
-# Academic Slide Adaptation Playbook (Turn-1 Deterministic Reference)
+# Academic Slide Template Adaptation Architecture Reference
 
-This reference documents the deterministic algorithms inside `scripts/slide_adapter/` invoked by `scripts/adapt_deck_cli.py` and `scripts/run_skill_safe.py`. It is intended for human review and maintenance; agents do not need to read this file during runtime execution.
+This document summarizes the four-stage split-turn pipeline implemented under `scripts/slide_adapter/` and invoked through `scripts/adapt_deck_cli.py`. It is provided for human maintenance and auditability; agents do not need to read this file during runtime execution.
 
-## 1. Turn-1 Deterministic Guarantee & Optional Overlay Contract
-- `adapt_deck_cli.py run-all` executes the entire ingestion, academic planning, OOXML construction, deterministic XML autofix, multi-tier rendering, SHA-256 synchronization, and minified `result.json` packaging in one command.
-- `/app/work/brief.md` stays strictly within `<= 4,500 B` so Turn-2 reading consumes minimal context tokens.
-- `/app/work/agent_overlay.json` (Turn-3, optional, `<= 2,500 B`) accepts only `summary`, `uncertainties`, and targeted `slide_edits[]`. Running `adapt_deck_cli.py finalize --autofix` merges valid edits and re-syncs all artifacts; if the overlay is absent, empty, or truncated/corrupt JSON, Turn-1 deliverables remain completely preserved with exit code `0`.
+## 1. Four-Stage Split-Turn Pipeline (`extract` -> `read` -> `slots + notes` -> `build-finalize`)
+- **Stage 1 (`adapt_deck_cli.py extract`)**: Auto-discovers `/input` across all 4 topologies, persists paths in `/app/work/p710_run_state.json`, parses external `.pptx`/`.potx` master/theme SHA-256 and `<p:ph>` slots, splits primary manuscript paragraphs (`P001..P0NN`) into `<= 6,000 B` `/app/work/p710_chunk_NN.md` files, inventories figures and referenced-but-missing figures, writes `/app/work/p710_master_spec.json` and `/app/work/p710_brief.md` (`<= 5,500 B`), and records Turn-1 `status="partial"` in `/app/output/result.json`.
+- **Stage 3A (`/app/work/p710_slide_slots.json`, `<= 9,500 B`)**: Compact structured slide deck plan authored by the agent with declarative Assertion-Evidence titles, concise quantitative bullets (`<= 4` per content slide), 100%-column `table_csv` references, single-unit `chart_spec`, verified figure bindings, and complete verbatim source quotes anchored to `P001..P0NN`.
+- **Stage 3B (`/app/work/p710_speaker_notes.md`, `<= 9,500 B`)**: Slide-specific conference oral delivery script (`## Slide 1` .. `## Slide N`) calibrated to talk duration with spoken transitions, metric commentary, and Q&A preparation isolated from visible bullets.
+- **Stage 4 (`adapt_deck_cli.py build-finalize --autofix`)**: Assembles Turn-3A/3B inputs with graceful schema coercion and non-blocking fallback, builds byte-identical master/theme OOXML `deck.pptx`, runs C01-C14 verification and deterministic repair, exports `deck.pdf` + `1280x720` previews + `mapping-report.md`, syncs post-repair `deck_sha256`, and commits terminal `status="answered"` `/app/output/result.json`.
 
-## 2. PresentationML Inheritance & Geometry Invariants
-- **Master & Theme Preservation**: `.potx` files have their `[Content_Types].xml` main presentation type normalized in memory without modifying `slideMaster1.xml` or `theme1.xml` bytes.
-- **Placeholder Binding (`bare_txbox == 0`)**: Every title, subtitle, and content text frame writes into genuine layout `<p:ph>` slots; unused placeholders are pruned so zero empty ghost boxes remain.
-- **Unit-Homogeneous Charts**: `UnitHomogeneousChartSelector` groups table columns strictly by identical physical unit before creating native `<c:chart>` series, avoiding mixed-unit Y-axes.
-- **2D AABB Repulsion & 3-Channel WCAG Repair**: `DeckAuditorAndRepairer` re-unpacks `deck.pptx` independently via stdlib `zipfile`, clamps out-of-bounds shapes, separates colliding bounding boxes iteratively, restores stretched image native aspect ratios, and enforces `>= 4.5:1` contrast across body shapes, `<a:tbl>` cells, and `<c:chart>` XML labels.
-- **Untouched Slide Preservation**: When `untouched_slide_indices` is supplied alongside a starting `.pptx`, original slide XML parts are preserved byte-identically (`untouched_drifts == 0`).
-
-## 3. Multi-Tier Rendering & Honest Status Reporting
-1. **LibreOffice (`soffice --headless`)**: Isolated temporary user profile -> `deck.pdf` -> PyMuPDF/pdftoppm `1280x720` PNGs + `/BaseFont` font-substitution scan.
-2. **Pillow Visual Renderer Fallback**: Renders `1280x720` RGB slides with theme headers, wrapped text, table grids, chart bars, and embedded `ppt/media/*` thumbnails, exporting a real multi-page `deck.pdf` while honestly recording `libreoffice_status="unavailable_in_runtime"`.
-3. **Pure-Stdlib Fallback**: Emits valid RGB PNGs (`zlib`) and multi-page `%PDF-1.4` (`deck.pdf`) with zero third-party packages.
+## 2. PresentationML & Rendering Guarantees
+- **Master/Theme Preservation**: External `.pptx`/`.potx` `slideMaster` and `theme1.xml` bytes are preserved identically (`master_byte_identical=true`, `theme_byte_identical=true`) while resolving `screen4x3` conflicts on 16:9 canvases.
+- **Table & Chart Fidelity**: Wide tables (`>= 5` columns) automatically adopt a stacked full-width layout conserving 100% of CSV columns with proportional widths; native `<c:chart>` series enforce single-unit vertical-axis homogeneity and zero-height bar geometry for `0.0` baselines.
+- **Multi-Tier Visual Export**: Auto-detects LibreOffice (`libreoffice_pdf`) and transparently transitions to Pillow `1280x720` CJK-safe RGB + multi-page PDF (`pillow_vector_pdf`) or pure-stdlib PNG/PDF 1.4 (`stdlib_vector_pdf`), recording exact renderer provenance in `render_metadata`.

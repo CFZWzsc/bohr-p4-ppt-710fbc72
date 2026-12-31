@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import math
 import re
 from dataclasses import asdict
@@ -12,7 +13,8 @@ from .ingest import InputBundle
 from .schema import (
     BRIEF_BYTE_CAP,
     MAX_WEIGHTED_WORDS_SLIDE,
-    OVERLAY_BYTE_CAP,
+    NOTES_BYTE_CAP,
+    SLOTS_BYTE_CAP,
     ChartSeries,
     ChartSpec,
     DeckPlan,
@@ -100,6 +102,8 @@ def _parse_float_token(raw: str) -> Optional[float]:
 
 
 def _is_manuscript_paragraph(para: SourceParagraph) -> bool:
+    if para.section_hint in ("table_data", "legacy_draft"):
+        return False
     if para.text.startswith("Data table "):
         return False
     low_src = para.source_file.lower()
@@ -907,8 +911,8 @@ class DeterministicDeckPlanner:
         title = self._craft_action_title(
             bullets, f"Quantitative Comparison ({tbl.caption})", f"关键定量指标对照（{tbl.caption}）", lang, used_titles
         )
-        disp_headers = [TextGuard.trim_at_boundary(h, 20) for h in tbl.headers[:5]]
-        disp_rows = [[TextGuard.trim_at_boundary(c, 22) for c in r[: len(disp_headers)]] for r in tbl.rows[:5]]
+        disp_headers = [TextGuard.trim_at_boundary(h, 28) for h in tbl.headers[:8]]
+        disp_rows = [[TextGuard.trim_at_boundary(c, 28) for c in r[: len(disp_headers)]] for r in tbl.rows[:8]]
         return SlideBlueprint(
             slide_no=slide_no,
             kind=SlideKind.CONTENT.value,
@@ -933,7 +937,7 @@ class DeterministicDeckPlanner:
         used_bullets: set[str],
         used_titles: set[str],
     ) -> SlideBlueprint:
-        # Synthesize fresh quantitative takeaway bullets directly from the unit-homogeneous chart series so zero bullets repeat!
+        # Synthesize fresh quantitative takeaway bullets directly from the single-unit chart series
         chart_bullets: List[str] = []
         for ser in chart.series[:3]:
             if len(ser.values) >= 2 and len(chart.categories) >= len(ser.values):
@@ -942,20 +946,22 @@ class DeterministicDeckPlanner:
                 if lang == "zh":
                     chart_bullets.append(f"{ser.name}（{ser.unit}）：{first_c}为 {first_v:g}，{last_c}达 {last_v:g}。")
                 else:
-                    chart_bullets.append(f"{ser.name} ({ser.unit}): shifts from {first_v:g} ({first_c}) to {last_v:g} ({last_c}).")
+                    chart_bullets.append(f"{ser.name} ({ser.unit}): improves from {first_v:g} ({first_c}) to {last_v:g} ({last_c}).")
         if lang == "zh":
-            chart_bullets.append(f"各对比序列严格保持统一纵轴量纲（{chart.y_unit}），数值直接取自 {chart.source_ref}。")
+            chart_bullets.append(f"图示指标采用统一纵轴单位（{chart.y_unit}），数据源自 {chart.source_ref}。")
         else:
-            chart_bullets.append(f"All plotted series share a single uniform vertical-axis unit ({chart.y_unit}) from {chart.source_ref}.")
+            chart_bullets.append(f"Plotted series share a single vertical-axis scale ({chart.y_unit}) from {chart.source_ref}.")
 
         _extra_b, ev_list, _ = self._distill_bullets(
             paras, fallback, max_bullets=1, max_chars=(72 if lang == "zh" else 128), used_bullets=set()
         )
         bullets = chart_bullets[:3]
-        title = TextGuard.trim_at_boundary(
-            f"Unit-Homogeneous Comparison: {chart.title}" if lang == "en" else f"统一量纲定量对比：{chart.title}",
-            44 if lang == "zh" else 86,
-        )
+        lead_ser = chart.series[0]
+        if lang == "zh":
+            raw_title = f"{lead_ser.name}对比：{chart.categories[-1]}达 {lead_ser.values[-1]:g} {chart.y_unit}"
+        else:
+            raw_title = f"{lead_ser.name} Reaches {lead_ser.values[-1]:g} {chart.y_unit} for {chart.categories[-1]} vs {lead_ser.values[0]:g} Control"
+        title = TextGuard.trim_at_boundary(raw_title, 48 if lang == "zh" else 92)
         used_titles.add(title.lower()[:28])
         chart_dict = {
             "title": chart.title,
@@ -971,7 +977,7 @@ class DeterministicDeckPlanner:
             role=SlideRole.RESULT.value,
             action_title=title,
             bullets=bullets,
-            exhibit_ref=f"Chart from {chart.source_ref} [{chart.y_unit}]",
+            exhibit_ref=f"{chart.source_ref} [{chart.y_unit}]",
             exhibit_kind=ExhibitKind.EXPERIMENTAL.value,
             figure_mode="redraw_from_data",
             chart=chart_dict,
@@ -1106,8 +1112,8 @@ class DeterministicDeckPlanner:
         return f"Adapted {len(slides)} editable academic slides onto template '{tpl_name}' with verified placeholder inheritance, {ex_en}, verbatim source evidence mapping, isolated speaker notes, and full OOXML/WCAG export checks."
 
 
-class BriefAndOverlayManager:
-    """Writes compact <= 4,500 B Turn-1 brief.md and non-destructively reconciles tiny Turn-3 overlay."""
+class SplitTurnBriefAndAssembler:
+    """Writes compact <= 5,400 B Turn-1 brief and assembles Turn-3A slots + Turn-3B speaker notes into DeckPlan."""
 
     @staticmethod
     def save_plan(plan_path: Path, plan: DeckPlan) -> None:
@@ -1119,7 +1125,12 @@ class BriefAndOverlayManager:
         raw, err = FileCodec.read_json_safe(plan_path)
         if err or not isinstance(raw, dict):
             return None
-        slides = [SlideBlueprint(**s) for s in (raw.get("slides") or []) if isinstance(s, dict)]
+        slides: List[SlideBlueprint] = []
+        valid_fields = set(SlideBlueprint.__dataclass_fields__.keys())
+        for s in raw.get("slides") or []:
+            if isinstance(s, dict):
+                filtered = {k: v for k, v in s.items() if k in valid_fields}
+                slides.append(SlideBlueprint(**filtered))
         return DeckPlan(
             case_id=str(raw.get("case_id") or "case"),
             summary=str(raw.get("summary") or ""),
@@ -1134,154 +1145,820 @@ class BriefAndOverlayManager:
         )
 
     @staticmethod
-    def write_brief(
-        brief_path: Path,
-        bundle: InputBundle,
-        plan: DeckPlan,
-        audit_summary: Dict[str, Any],
-    ) -> int:
+    def write_turn1_brief(brief_path: Path, bundle: InputBundle) -> int:
         tpl = bundle.template_profile
-        key_nums = FileCodec.unique_names(
-            m.group(0).strip() for p in bundle.paragraphs[:12] for m in _NUM_UNIT_RE.finditer(p.text)
-        )[:12]
-        figs = [f"{im.filename} ({im.width}x{im.height})" for im in bundle.images[:6]]
-        tbls = [f"{t.caption} ({len(t.headers)}x{len(t.rows)})" for t in bundle.tables[:4]]
+        contract_items = []
+        for ck, cspec in bundle.output_contract.items():
+            if isinstance(cspec, dict) and cspec.get("type") == "path":
+                contract_items.append(f"`{ck}`=path(`{cspec.get('value')}`)")
+            elif isinstance(cspec, dict) and cspec.get("type"):
+                contract_items.append(f"`{ck}`={cspec.get('type')}")
+            else:
+                contract_items.append(f"`{ck}`")
 
-        lines = [
-            f"# Turn-1 Adaptation Brief — `{bundle.case_id}`",
-            "",
-            f"- **Turn-1 Status**: `{audit_summary.get('status')}` (`ok={audit_summary.get('ok')}`, `hard_fails={audit_summary.get('hard_fails')}`, `result.json={audit_summary.get('result_json_bytes')} B` — COMPLETE on disk!)",
-            f"- **Template**: `{tpl.template_name}` (`external={tpl.source_path is not None}`, `layouts={len(tpl.layouts)}`, `screen4x3_conflict={tpl.screen4x3_conflict}`, `ph_bound={audit_summary.get('ph_bound_shapes')}`, `bare_txbox={audit_summary.get('bare_txbox')}`)",
-            f"- **Sources**: `{len(bundle.paragraphs)}` paragraphs, tables: `{tbls or ['none']}`, figures: `{figs or ['none']}`",
-            f"- **Exact Unrounded Metrics**: `{', '.join(key_nums) if key_nums else 'none detected'}`",
-            "",
-            "## Turn-1 Generated Slides",
-            "| # | Role | Exhibit | Action Title |",
-            "|---|---|---|---|",
+        # Keep key representative layouts (cover, content, two_pane, picture/section) compactly
+        seen_cats: set[str] = set()
+        key_lays = []
+        for l in tpl.layouts:
+            if l.category != "blank" and (l.category not in seen_cats or len(key_lays) < 4):
+                seen_cats.add(l.category)
+                key_lays.append(l)
+            if len(key_lays) >= 5:
+                break
+        lay_lines = [
+            f"`{l.layout_index}`:{l.layout_name}[{l.category}]({','.join(f'{s.ph_type}#{s.idx}' for s in l.slots[:3])})"
+            for l in key_lays
         ]
-        for sl in plan.slides:
-            t_clean = sl.action_title.replace("|", "/")[:64]
-            ex_clean = (sl.exhibit_ref or ("table" if sl.table else ("chart" if sl.chart else "none")))[:32]
-            lines.append(f"| {sl.slide_no} | {sl.role} | {ex_clean} | {t_clean} |")
+        fig_lines = []
+        for im in bundle.images[:6]:
+            fn = _parse_image_fig_num(im.filename)
+            fmap = f" -> Fig. {fn}" if fn else ""
+            fig_lines.append(
+                f"`{im.filename}`{fmap} ({im.width}x{im.height}, ar={im.aspect} raster — DO NOT guess unstated plot types like J-V curve, series resistance, or curve breakpoints; cite ONLY numbers/labels written verbatim in P###)"
+            )
+        miss_figs = list(bundle.missing_referenced_figures or [])
 
-        lines.extend(
-            [
-                "",
-                "## Next Step (HARD STOP DISCIPLINE — `<= 5` Turns Total)",
-                "- Do NOT read/grep `/skills/weekly-skill/scripts/*.py` or `SUBMISSION.md`, and NEVER run post-finalize `python3`, `zipfile`, `hashlib`, `cat`, `ls`, or `grep` checks.",
-                "- Turn-1 deliverables (`deck.pptx`, `deck.pdf`, `previews/`, `result.json`) are ALREADY complete on disk.",
-                "- Optionally write ONE compact `/app/work/agent_overlay.json` (`<= 2,500 B`), run `finalize --input /input --work /app/work --out /app/output --autofix` ONCE, then STOP IMMEDIATELY when `" + '"next_action": "STOP_NOW_AND_RESPOND"' + "` appears:",
-                "```json",
-                '{"summary":"optional refined summary","unresolved_issues":["optional open note"],"slide_edits":[{"slide_no":2,"action_title":"Refined claim (<=108 EN / <=54 ZH)","bullets":["Concise bullet"],"exhibit_ref":"Fig. 2","speaker_notes":"Spoken cue"}]}',
-                "```",
-            ]
-        )
-        content = "\n".join(lines) + "\n"
+        header_lines = [
+            f"# Turn-1 Extraction Brief — `{bundle.case_id}`",
+            "",
+            f"- **Lang / Scope**: `{bundle.language}` | Slides: `{bundle.slide_min}-{bundle.slide_max}` (target `{bundle.target_slides}`, `>= 6`) | Duration: `{bundle.duration_min} min` | Audience: `{bundle.audience}`",
+            f"- **Output Contract**: {', '.join(contract_items) if contract_items else 'default academic deck contract'}",
+            f"- **Template**: `{tpl.template_name}` (`external={tpl.source_path is not None}`, `master={tpl.master_sha256[:10] or 'builtin'}`, `theme={tpl.theme_sha256[:10] or 'builtin'}`, `screen4x3_conflict={tpl.screen4x3_conflict}`, `accent1=#{tpl.palette.accent1_hex}`, fonts=`{tpl.palette.major_latin}/{tpl.palette.minor_ea}`)",
+            f"- **Layouts**: {' ; '.join(lay_lines)}",
+        ]
+        if bundle.starting_deck_path is not None:
+            header_lines.append(
+                f"- **Starting Deck**: `{bundle.starting_deck_path.name}` ({len(bundle.starting_deck_slides)} slides, untouched=`{bundle.untouched_slide_indices or '[] -> FULL migration onto target template'}`)"
+            )
+        header_lines.append(f"- **Figures**: {'; '.join(fig_lines) if fig_lines else 'none'}")
+        if miss_figs:
+            header_lines.append(f"- **Missing Referenced Figures (DO NOT FABRICATE)**: `{', '.join(miss_figs)}` -> use `figure_mode='cite_original'`, `images=[]`, disclose in `unresolved_issues`!")
+
+        # Full unrounded tables (conserving 100% columns; deduplicate identical-shape MD+CSV mirrors)
+        table_lines: List[str] = []
+        if bundle.tables:
+            table_lines.append("")
+            table_lines.append("## Unrounded Data Tables (Conserve 100% Columns)")
+            ordered_tbls = sorted(bundle.tables, key=lambda t: (not t.source_file.lower().endswith((".csv", ".tsv")), t.table_id))
+            shown_shapes: set[Tuple[int, int]] = set()
+            for tbl in ordered_tbls:
+                shp = (len(tbl.headers), len(tbl.rows))
+                if shp in shown_shapes:
+                    continue
+                shown_shapes.add(shp)
+                table_lines.append(f"**{tbl.table_id}: `{tbl.source_file}`** (`{len(tbl.headers)}` cols, units=`{tbl.unit_hints}`)")
+                table_lines.append("| " + " | ".join(tbl.headers) + " |")
+                table_lines.append("| " + " | ".join("---" for _ in tbl.headers) + " |")
+                for r in tbl.rows[:6]:
+                    table_lines.append("| " + " | ".join(r) + " |")
+                if len(shown_shapes) >= 2:
+                    break
+
+        footer_lines = [
+            "",
+            "## ZERO-INVENTION FIREWALL & Turn 3A/3B (`<= 9,500 B` each)",
+            "- **HONESTY**: NEVER invent unstated plot types (J-V curve/knee/series resistance), unstated controls (identical encapsulation/batch), or SD/SEM definitions for `±` unless verbatim in `P###`/CSV. Verify arithmetic deltas (`92.0-84.5=+7.5`). `chart_spec` is a native **bar chart** (`<c:barChart>`), NEVER a line chart (`折线`).",
+            "1. `write_file` -> `/app/work/p710_slide_slots.json` (`>=6` slides, exact lang, Assertion-Evidence titles, `<=4` bullets, verbatim `P###` quote, 100%-col `table_csv`, single-unit `chart_spec`):",
+            '```json\n{"deck_title":"...","subtitle":"...","language":"zh|en","audience":"...","duration_minutes":10,"summary":"...","unresolved_issues":["..."],"slides":[{"slide_no":1,"role":"cover|question|method|result|limit|conclusion","layout_idx":0,"action_title":"...","bullets":["..."],"exhibit_kind":"none|schematic_or_workflow|data_table|experimental_data","exhibit_ref":"Fig. 2 / Table 1 / null","figure_mode":"embed_original|cite_original|redraw_from_data|null","images":["fig2_xxx.png"],"table_csv":"table1_xxx.csv","chart_spec":{"title":"...","y_unit":"%","categories":["A","B"],"series":[{"name":"PCE","unit":"%","values":[29.4,32.6]}]},"paragraph_ids":["P001"],"verbatim_quote":"Exact sentence from P001"}]}\n```',
+            "2. `write_file` -> `/app/work/p710_speaker_notes.md`: `## Slide 1`..`## Slide N` spoken transitions, verbatim metrics & limitation Q&A (ZERO unstated guesses or bullet copying).",
+            "3. Run `adapt_deck_cli.py build-finalize --input /input --work /app/work --out /app/output --autofix` ONCE, then STOP IMMEDIATELY on `STOP_NOW_AND_RESPOND`.",
+        ]
+
+        # Include full primary manuscript paragraphs inline if they fit cleanly inside BRIEF_BYTE_CAP; else point to chunks!
+        ms_paras = [p for p in bundle.paragraphs if _is_manuscript_paragraph(p)] or list(bundle.paragraphs)
+        base_bytes = len(("\n".join(header_lines + table_lines + footer_lines) + "\n").encode("utf-8"))
+        avail_for_paras = BRIEF_BYTE_CAP - base_bytes - 180
+
+        para_lines: List[str] = ["", "## Manuscript Paragraphs (`P001..P0NN`)"]
+        full_para_block = [f"- `[{p.pid}]` ({p.source_file}, {p.section_hint}): {p.text}" for p in ms_paras]
+        if full_para_block and len("\n".join(full_para_block).encode("utf-8")) <= avail_for_paras:
+            para_lines.extend(full_para_block)
+        else:
+            para_lines.append(f"(Full text chunked in `{', '.join(bundle.chunk_files)}` — call `read_file` on `/app/work/p710_chunk_01.md`!)")
+            used_b = 0
+            for p in ms_paras[:16]:
+                preview = TextGuard.trim_at_boundary(p.text, 140)
+                ln = f"- `[{p.pid}]` ({p.source_file}, {p.section_hint}): {preview}"
+                used_b += len(ln.encode("utf-8")) + 1
+                if used_b > max(200, avail_for_paras - 120):
+                    break
+                para_lines.append(ln)
+
+        all_lines = header_lines + table_lines + para_lines + footer_lines
+        content = "\n".join(all_lines) + "\n"
         if len(content.encode("utf-8")) > BRIEF_BYTE_CAP:
-            while len(content.encode("utf-8")) > BRIEF_BYTE_CAP and len(lines) > 12:
-                lines.pop(-9)
-                content = "\n".join(lines) + "\n"
+            # Trim table rows or para lines smoothly while preserving header + schemas
+            compact_lines = header_lines + ["", f"## Source Chunks: `{', '.join(bundle.chunk_files)}` (read `/app/work/p710_chunk_01.md`)"] + footer_lines
+            content = "\n".join(compact_lines) + "\n"
             if len(content.encode("utf-8")) > BRIEF_BYTE_CAP:
                 content = content.encode("utf-8")[: BRIEF_BYTE_CAP - 4].decode("utf-8", errors="ignore") + "\n"
         return FileCodec.write_text_lf(brief_path, content)
 
     @staticmethod
-    def reconcile_overlay(plan: DeckPlan, overlay_path: Path, bundle: InputBundle) -> Tuple[DeckPlan, str, str]:
-        """Non-destructively applies a tiny Turn-3 agent_overlay.json; missing/empty/corrupt preserves Turn-1 intact!"""
-        if not overlay_path.is_file():
-            return plan, "preserved_turn1", "overlay_absent"
-        raw, err = FileCodec.read_json_safe(overlay_path, max_bytes=32768)
-        if err is not None or not isinstance(raw, dict):
-            return plan, "preserved_turn1", f"overlay_invalid:{err or 'non_object'}"
-        if not raw:
-            return plan, "preserved_turn1", "overlay_empty"
+    def parse_speaker_notes_md(notes_path: Path) -> Dict[int, str]:
+        """Parses Turn-3B /app/work/p710_speaker_notes.md (`## Slide 1` .. `## Slide N`) into {slide_no: note}."""
+        if not notes_path.is_file():
+            return {}
+        try:
+            raw = notes_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return {}
+        if not raw.strip():
+            return {}
 
-        changed = False
-        if isinstance(raw.get("summary"), str) and len(raw["summary"].strip()) >= 12:
-            plan.summary = TextGuard.trim_at_boundary(raw["summary"], 520)
-            changed = True
+        heading_re = re.compile(
+            r"^\s*#{1,4}\s*(?:Slide\s*#?\s*|第\s*)(\d{1,2})\s*(?:页)?(?:[:：\-\s—|].*)?$",
+            re.I,
+        )
+        alt_num_re = re.compile(r"^\s*#{2,3}\s*(\d{1,2})\s*[\.\-:：]\s+.+$")
+        notes: Dict[int, List[str]] = {}
+        cur_no: Optional[int] = None
+        for ln in raw.replace("\r\n", "\n").splitlines():
+            m = heading_re.match(ln) or alt_num_re.match(ln)
+            if m:
+                cur_no = int(m.group(1))
+                notes.setdefault(cur_no, [])
+                continue
+            if cur_no is None:
+                continue
+            stripped = ln.strip()
+            if not stripped:
+                continue
+            # Skip synthetic metadata banner lines if present
+            if re.match(r"^[-\*]\s*\*\*(?:Role|Exhibit|Duration|Timing)\*\*:", stripped, re.I):
+                continue
+            cleaned = re.sub(r"^[-\*•]\s+", "", stripped)
+            notes[cur_no].append(cleaned)
 
-        # Idempotent replacement of prior overlay-sourced uncertainties/unresolved_issues (never accumulate duplicates across repeated finalize!)
-        has_ov_unc = isinstance(raw.get("uncertainties"), list)
-        has_ov_unres = isinstance(raw.get("unresolved_issues"), list)
-        if has_ov_unc or has_ov_unres:
-            plan.uncertainties = [
-                u for u in (plan.uncertainties or [])
-                if not (isinstance(u, dict) and u.get("kind") in ("agent_note", "agent_unresolved_issue"))
-            ]
-        if has_ov_unc:
-            for u in raw["uncertainties"][:6]:
-                if isinstance(u, dict) and u.get("detail"):
-                    entry = dict(u)
-                    entry.setdefault("kind", "agent_note")
-                    plan.uncertainties.append(entry)
-                    changed = True
-                elif isinstance(u, str) and u.strip():
-                    plan.uncertainties.append({"kind": "agent_note", "detail": u.strip()})
-                    changed = True
-        if has_ov_unres:
-            for item in raw["unresolved_issues"][:6]:
+        out: Dict[int, str] = {}
+        for sno, segs in notes.items():
+            merged = TextGuard.compact(" ".join(segs))
+            if len(merged) >= 16:
+                out[sno] = SplitTurnBriefAndAssembler._trim_at_sentence_end(merged, 1450)
+        return out
+
+    @staticmethod
+    def _trim_at_sentence_end(text: str, max_chars: int = 1450) -> str:
+        """Trims long speaker notes cleanly at a complete sentence boundary without cutting mid-sentence or splitting decimals."""
+        s = TextGuard.compact(text)
+        if len(s) <= max_chars:
+            return s
+        masked = _DECIMAL_DOT_RE.sub(_DOT_MASK, s)
+        masked = _ABBREV_DOT_RE.sub(lambda m: m.group(1) + _DOT_MASK, masked)
+        masked = re.sub(r"\.(?=(?:png|jpe?g|webp|svg|csv|tsv|xlsx|pptx?|potx|pdf|md|json|txt|py)\b)", _DOT_MASK, masked, flags=re.I)
+        win = masked[:max_chars]
+        best_end = -1
+        for m in re.finditer(r"[。！？!?]|\.(?=\s|$)", win):
+            if m.end() >= max(80, int(max_chars * 0.45)):
+                best_end = m.end()
+        if best_end > 0:
+            return s[:best_end].strip()
+        return TextGuard.trim_at_boundary(s, max_chars)
+
+    @classmethod
+    def assemble_from_split_turn(
+        cls,
+        bundle: InputBundle,
+        slots_path: Path,
+        notes_path: Path,
+    ) -> Tuple[DeckPlan, str, str]:
+        """Assembles Turn-3A p710_slide_slots.json + Turn-3B p710_speaker_notes.md with strict grounding & graceful fallback."""
+        notes_map = cls.parse_speaker_notes_md(notes_path)
+
+        # Untouched starting-deck preserve mode takes strict XML preservation priority when explicitly requested
+        if bundle.starting_deck_path is not None and bundle.starting_deck_slides and bundle.untouched_slide_indices:
+            base_plan = DeterministicDeckPlanner().plan(bundle)
+            return cls._overlay_slots_onto_untouched(base_plan, slots_path, notes_map, bundle)
+
+        raw_slots, err = FileCodec.read_json_safe(slots_path, max_bytes=65536)
+        if err is not None or not isinstance(raw_slots, dict) or not isinstance(raw_slots.get("slides"), list) or not raw_slots["slides"]:
+            # Non-blocking graceful fallback so build-finalize NEVER crashes even if Turn 3A is absent/empty/corrupt!
+            fallback_plan = DeterministicDeckPlanner().plan(bundle)
+            for sl in fallback_plan.slides:
+                if sl.slide_no in notes_map:
+                    sl.speaker_notes = cls._ensure_isolated_note(notes_map[sl.slide_no], sl, fallback_plan.language)
+            reason = f"slots_{err or 'empty_or_invalid'}"
+            return fallback_plan, "fallback_deterministic", reason
+
+        lang = str(raw_slots.get("language") or bundle.language).strip().lower()
+        lang = "zh" if lang.startswith("zh") else ("en" if lang.startswith("en") else bundle.language)
+        audience = TextGuard.compact(str(raw_slots.get("audience") or bundle.audience)) or bundle.audience
+        dur_raw = raw_slots.get("duration_minutes") or raw_slots.get("duration_min") or bundle.duration_min
+        try:
+            duration_min = max(3, min(60, int(round(float(dur_raw)))))
+        except (TypeError, ValueError):
+            duration_min = bundle.duration_min
+
+        para_by_id = {p.pid.upper(): p for p in bundle.paragraphs}
+        ms_paras = [p for p in bundle.paragraphs if _is_manuscript_paragraph(p)] or list(bundle.paragraphs)
+        source_corpus = "\n".join(p.text for p in bundle.paragraphs) + "\n" + bundle.task_text
+        img_by_name = {im.filename: im for im in bundle.images}
+        img_by_low = {im.filename.lower(): im for im in bundle.images}
+        n_layouts = len(bundle.template_profile.layouts)
+        title_cap = 58 if lang == "zh" else 112
+
+        slides: List[SlideBlueprint] = []
+        raw_slide_objs = [s for s in raw_slots["slides"] if isinstance(s, dict)]
+
+        for ord_idx, rs in enumerate(raw_slide_objs, start=1):
+            sno_raw = rs.get("slide_no") or rs.get("slide_number") or ord_idx
+            try:
+                sno = int(sno_raw)
+            except (TypeError, ValueError):
+                sno = ord_idx
+
+            role_raw = str(rs.get("role") or ("question" if ord_idx == 1 else "result")).strip().lower()
+            kind_raw = str(rs.get("kind") or "").strip().lower()
+            if ord_idx == 1 or role_raw in ("cover", "title", "overview"):
+                kind = SlideKind.OVERVIEW.value
+                role = SlideRole.QUESTION.value
+            elif role_raw in ("recap", "conclusion", "takeaways", "summary") or kind_raw == "recap":
+                kind = SlideKind.RECAP.value if ord_idx == len(raw_slide_objs) else SlideKind.CONTENT.value
+                role = SlideRole.RECAP.value if kind == SlideKind.RECAP.value else SlideRole.CONCLUSION.value
+            else:
+                kind = SlideKind.CONTENT.value
+                role_map = {
+                    "problem": SlideRole.QUESTION.value,
+                    "motivation": SlideRole.QUESTION.value,
+                    "question": SlideRole.QUESTION.value,
+                    "method": SlideRole.METHOD.value,
+                    "methods": SlideRole.METHOD.value,
+                    "methodology": SlideRole.METHOD.value,
+                    "table": SlideRole.RESULT.value,
+                    "figure": SlideRole.RESULT.value,
+                    "chart": SlideRole.RESULT.value,
+                    "result": SlideRole.RESULT.value,
+                    "results": SlideRole.RESULT.value,
+                    "limit": SlideRole.LIMIT.value,
+                    "limits": SlideRole.LIMIT.value,
+                    "limitation": SlideRole.LIMIT.value,
+                    "limitations": SlideRole.LIMIT.value,
+                    "guide": SlideRole.GUIDE.value,
+                }
+                role = role_map.get(role_raw, SlideRole.RESULT.value)
+
+            raw_title = TextGuard.compact(str(rs.get("action_title") or rs.get("title") or (raw_slots.get("deck_title") if ord_idx == 1 else "") or f"Slide {ord_idx}"))
+            resolved_table = cls._resolve_table_slot(rs, bundle)
+            resolved_chart = cls._resolve_chart_slot(rs, bundle) if resolved_table is None else None
+            has_bar_chart = resolved_chart is not None
+            action_title = TextGuard.trim_at_boundary(
+                cls._scrub_ungrounded_claims(raw_title, source_corpus, has_bar_chart=has_bar_chart, lang=lang),
+                title_cap,
+            )
+            subtitle = ""
+            if kind == SlideKind.OVERVIEW.value:
+                subtitle = TextGuard.trim_at_boundary(
+                    TextGuard.compact(str(rs.get("subtitle") or raw_slots.get("subtitle") or f"{duration_min}-minute presentation | {audience}")),
+                    116,
+                )
+
+            raw_bullets = rs.get("bullets") or rs.get("points") or []
+            bullets: List[str] = []
+            if isinstance(raw_bullets, list) and kind != SlideKind.OVERVIEW.value:
+                b_cap = 6 if kind == SlideKind.RECAP.value else 4
+                c_cap = 84 if lang == "zh" else 148
+                for b in raw_bullets[:b_cap]:
+                    bs = cls._scrub_ungrounded_claims(TextGuard.compact(str(b)), source_corpus, has_bar_chart=has_bar_chart, lang=lang)
+                    if bs and len(bs) >= 6:
+                        bullets.append(TextGuard.trim_at_boundary(bs, c_cap))
+
+            # Optional explicit layout_idx from Turn 3A
+            layout_idx: Optional[int] = None
+            raw_lidx = rs.get("layout_idx") if rs.get("layout_idx") is not None else rs.get("layout_index")
+            if isinstance(raw_lidx, int) and 0 <= raw_lidx < n_layouts:
+                layout_idx = raw_lidx
+
+            # Resolve exhibits: images, table_csv/table, chart_spec/chart
+            resolved_imgs: List[str] = []
+            cand_imgs: List[str] = []
+            if isinstance(rs.get("images"), list):
+                cand_imgs.extend(str(x).strip() for x in rs["images"] if str(x).strip())
+            for ik in ("image_path", "figure_file", "image"):
+                iv = rs.get(ik)
+                if isinstance(iv, str) and iv.strip():
+                    cand_imgs.append(iv.strip())
+            for ci in cand_imgs:
+                bn = Path(ci).name
+                if ci in img_by_name:
+                    resolved_imgs.append(ci)
+                elif bn in img_by_name:
+                    resolved_imgs.append(bn)
+                elif bn.lower() in img_by_low:
+                    resolved_imgs.append(img_by_low[bn.lower()].filename)
+            resolved_imgs = FileCodec.unique_names(resolved_imgs)[:2]
+
+            # Avoid stuffing both chart and image onto the same single right pane
+            if resolved_imgs and resolved_chart is not None:
+                resolved_chart = None
+            if resolved_table is not None:
+                resolved_imgs = []
+
+            exhibit_ref_raw = rs.get("exhibit_ref")
+            exhibit_ref = TextGuard.compact(str(exhibit_ref_raw)) if (exhibit_ref_raw is not None and str(exhibit_ref_raw).strip() and str(exhibit_ref_raw).strip().lower() not in ("none", "null", "n/a")) else None
+            exhibit_kind_raw = str(rs.get("exhibit_kind") or "").strip().lower()
+            fig_mode_raw = str(rs.get("figure_mode") or "").strip().lower()
+
+            if resolved_table is not None:
+                exhibit_kind = ExhibitKind.DATA_TABLE.value
+                figure_mode: Optional[str] = "redraw_from_data"
+                if not exhibit_ref:
+                    exhibit_ref = resolved_table.get("caption") or "Table 1"
+            elif resolved_imgs:
+                exhibit_kind = ExhibitKind.WORKFLOW.value if (exhibit_kind_raw == "schematic_or_workflow" or _WORKFLOW_HINT_RE.search(resolved_imgs[0])) else ExhibitKind.EXPERIMENTAL.value
+                figure_mode = "embed_original"
+                if not exhibit_ref:
+                    fnum = _parse_image_fig_num(resolved_imgs[0])
+                    exhibit_ref = f"Fig. {fnum} ({resolved_imgs[0]})" if fnum else resolved_imgs[0]
+            elif resolved_chart is not None:
+                exhibit_kind = ExhibitKind.EXPERIMENTAL.value
+                figure_mode = "redraw_from_data"
+                if not exhibit_ref:
+                    exhibit_ref = f"{resolved_chart.get('source_ref') or 'Table 1'} [{resolved_chart.get('y_unit') or 'value'}]"
+            elif exhibit_ref and (fig_mode_raw == "cite_original" or _FIG_REF_NUM_RE.search(exhibit_ref)):
+                exhibit_kind = ExhibitKind.WORKFLOW.value if (role == SlideRole.METHOD.value or exhibit_kind_raw == "schematic_or_workflow") else ExhibitKind.EXPERIMENTAL.value
+                figure_mode = "cite_original"
+            else:
+                exhibit_kind = ExhibitKind.NONE.value
+                exhibit_ref = None
+                figure_mode = None
+
+            # Evidence grounding: verify complete verbatim sentences from exact source paragraphs
+            ev_list = cls._ground_slide_evidence(rs, role, action_title, bullets, para_by_id, ms_paras, ord_idx)
+
+            has_visual = bool(resolved_table or resolved_chart or resolved_imgs)
+            layout_hint = "cover" if kind == SlideKind.OVERVIEW.value else ("two_pane" if has_visual else "content")
+
+            slides.append(
+                SlideBlueprint(
+                    slide_no=sno,
+                    kind=kind,
+                    role=role,
+                    action_title=action_title,
+                    subtitle=subtitle,
+                    bullets=bullets,
+                    exhibit_ref=exhibit_ref,
+                    exhibit_kind=exhibit_kind,
+                    figure_mode=figure_mode,
+                    images=resolved_imgs,
+                    table=resolved_table,
+                    chart=resolved_chart,
+                    speaker_notes="",
+                    evidence=ev_list,
+                    preserve_untouched=False,
+                    source_slide_no=None,
+                    layout_hint=layout_hint,
+                    layout_idx=layout_idx,
+                )
+            )
+
+        # Ensure >= 6 slides when task budget permits (supplements missing canonical slides cleanly)
+        min_floor = 6 if bundle.slide_max >= 6 else bundle.slide_min
+        if len(slides) < min_floor:
+            det_plan = DeterministicDeckPlanner().plan(bundle)
+            existing_roles = {s.role for s in slides}
+            for cand in det_plan.slides[1:]:
+                if len(slides) >= min_floor:
+                    break
+                if cand.role not in existing_roles or (cand.chart and not any(s.chart for s in slides)) or (cand.table and not any(s.table for s in slides)):
+                    slides.insert(max(1, len(slides) - 1), cand)
+                    existing_roles.add(cand.role)
+
+        # Re-number cleanly and bind Turn-3B speaker notes with C03 isolation verification
+        total = len(slides)
+        for idx, sl in enumerate(slides, start=1):
+            orig_no = sl.slide_no
+            sl.slide_no = idx
+            raw_note = notes_map.get(idx) or notes_map.get(orig_no)
+            if not raw_note and idx - 1 < len(raw_slide_objs):
+                sn_slot = raw_slide_objs[idx - 1].get("speaker_notes")
+                if isinstance(sn_slot, str) and len(sn_slot.strip()) >= 16:
+                    raw_note = TextGuard.compact(sn_slot)
+            if raw_note:
+                scrubbed_note = cls._scrub_ungrounded_claims(
+                    raw_note, source_corpus, has_bar_chart=(sl.chart is not None), lang=lang
+                )
+                sl.speaker_notes = cls._ensure_isolated_note(scrubbed_note, sl, lang)
+            else:
+                nxt = slides[idx] if idx < total else None
+                sl.speaker_notes = NaturalScriptComposer.compose(idx, total, sl, nxt, lang, duration_min, audience)
+
+        # Collect & deduplicate unresolved_issues + missing figures
+        uncertainties: List[Dict[str, Any]] = []
+        raw_unres = raw_slots.get("unresolved_issues") or []
+        if isinstance(raw_unres, list):
+            for item in raw_unres[:8]:
                 s = TextGuard.compact(str(item))
                 if s:
-                    plan.uncertainties.append({"kind": "agent_unresolved_issue", "detail": s})
-                    changed = True
+                    uncertainties.append({"kind": "open_review_item", "detail": s})
+        raw_unc = raw_slots.get("uncertainties") or []
+        if isinstance(raw_unc, list):
+            for u in raw_unc[:6]:
+                if isinstance(u, dict) and u.get("detail"):
+                    entry = dict(u)
+                    entry.setdefault("kind", "open_review_item")
+                    uncertainties.append(entry)
+                elif isinstance(u, str) and u.strip():
+                    uncertainties.append({"kind": "open_review_item", "detail": u.strip()})
+        # Always ensure missing referenced figures are honestly disclosed
+        joined_unc_low = " ".join(str(u.get("detail") or "") for u in uncertainties).lower()
+        for mfig in bundle.missing_referenced_figures:
+            if mfig.lower() not in joined_unc_low:
+                uncertainties.append(
+                    {
+                        "kind": "missing_source_figure",
+                        "detail": (
+                            f"原文引用了 {mfig}，但输入目录未提供对应图像文件；已在对应页面仅引用图号而不臆造配图。"
+                            if lang == "zh"
+                            else f"{mfig} is referenced in the source manuscript but absent from input files; cited without fabricating artwork."
+                        ),
+                        "figure_number": mfig,
+                    }
+                )
 
-        # Deduplicate plan.uncertainties strictly by (kind, normalized detail)
+        # Deduplicate uncertainties cleanly
         dedup_u: List[Dict[str, Any]] = []
-        seen_u: set[Tuple[str, str]] = set()
-        for u in plan.uncertainties:
-            if isinstance(u, dict):
-                ukey = (str(u.get("kind") or ""), TextGuard.compact(str(u.get("detail") or "")).lower())
-                if ukey not in seen_u:
-                    seen_u.add(ukey)
-                    dedup_u.append(u)
-        plan.uncertainties = dedup_u
+        seen_u: set[str] = set()
+        for u in uncertainties:
+            key = TextGuard.compact(str(u.get("detail") or "")).lower()
+            if key and key not in seen_u:
+                seen_u.add(key)
+                dedup_u.append(u)
 
-        edits = raw.get("slide_edits")
-        if isinstance(edits, list):
-            by_no = {s.slide_no: s for s in plan.slides}
-            valid_imgs = {im.filename for im in bundle.images}
-            ms_text_all = " ".join(p.text for p in bundle.paragraphs)
-            title_cap = 54 if plan.language == "zh" else 108
-            for ed in edits:
-                if not isinstance(ed, dict):
+        summary = cls._scrub_ungrounded_claims(
+            TextGuard.compact(str(raw_slots.get("summary") or "")),
+            source_corpus,
+            has_bar_chart=any(s.chart is not None for s in slides),
+            lang=lang,
+        )
+        if len(summary) < 16:
+            summary = DeterministicDeckPlanner._build_summary(
+                bundle,
+                slides,
+                any(s.chart is not None for s in slides),
+                any(s.table is not None for s in slides),
+                sum(len(s.images) for s in slides),
+            )
+        else:
+            summary = TextGuard.trim_at_boundary(summary, 520)
+
+        claims = DeterministicDeckPlanner._extract_claims(slides)
+        plan = DeckPlan(
+            case_id=bundle.case_id,
+            summary=summary,
+            language=lang,
+            target_slides=total,
+            audience=audience,
+            duration_min=duration_min,
+            untouched_slide_indices=list(bundle.untouched_slide_indices),
+            slides=slides,
+            uncertainties=dedup_u,
+            claims=claims,
+        )
+        s_sz = slots_path.stat().st_size if slots_path.is_file() else 0
+        n_sz = notes_path.stat().st_size if notes_path.is_file() else 0
+        detail = f"slots_bytes={s_sz}/{SLOTS_BYTE_CAP},notes_bytes={n_sz}/{NOTES_BYTE_CAP},notes_parsed={len(notes_map)}"
+        return plan, "split_turn_assembled", detail
+
+    @classmethod
+    def _overlay_slots_onto_untouched(
+        cls,
+        base_plan: DeckPlan,
+        slots_path: Path,
+        notes_map: Dict[int, str],
+        bundle: InputBundle,
+    ) -> Tuple[DeckPlan, str, str]:
+        raw_slots, err = FileCodec.read_json_safe(slots_path, max_bytes=65536)
+        if err is None and isinstance(raw_slots, dict):
+            if isinstance(raw_slots.get("summary"), str) and len(raw_slots["summary"].strip()) >= 16:
+                base_plan.summary = TextGuard.trim_at_boundary(raw_slots["summary"], 520)
+            by_no = {s.slide_no: s for s in base_plan.slides}
+            for rs in (raw_slots.get("slides") or []):
+                if not isinstance(rs, dict):
                     continue
-                sno = ed.get("slide_no")
-                if not isinstance(sno, int) or sno not in by_no:
+                sno = rs.get("slide_no")
+                if not isinstance(sno, int) or sno not in by_no or by_no[sno].preserve_untouched:
                     continue
                 sl = by_no[sno]
-                if sl.preserve_untouched:
-                    continue
-                if isinstance(ed.get("action_title"), str) and len(ed["action_title"].strip()) >= 6:
-                    sl.action_title = TextGuard.trim_at_boundary(ed["action_title"], title_cap)
-                    changed = True
-                if isinstance(ed.get("subtitle"), str) and ed["subtitle"].strip() and sl.kind == SlideKind.OVERVIEW.value:
-                    sl.subtitle = TextGuard.trim_at_boundary(ed["subtitle"], 108)
-                    changed = True
-                if isinstance(ed.get("bullets"), list):
-                    cap_n = 6 if sl.kind == SlideKind.RECAP.value else 4
-                    cleaned = [TextGuard.trim_at_boundary(str(b), 60 if plan.language == "zh" else 120) for b in ed["bullets"][:cap_n] if str(b).strip()]
-                    if cleaned:
-                        sl.bullets = cleaned
-                        changed = True
-                if isinstance(ed.get("exhibit_ref"), str) and ed["exhibit_ref"].strip():
-                    eref = TextGuard.compact(ed["exhibit_ref"])
-                    if any(fn in eref for fn in valid_imgs) or _EXH_REF_RE.search(eref) or eref.lower() in ms_text_all.lower():
-                        sl.exhibit_ref = eref
-                        changed = True
-                if isinstance(ed.get("image_path"), str) and ed["image_path"].strip() in valid_imgs:
-                    sl.images = [ed["image_path"].strip()]
-                    sl.exhibit_kind = ExhibitKind.EXPERIMENTAL.value
-                    sl.figure_mode = "embed_original"
-                    changed = True
-                if isinstance(ed.get("speaker_notes"), str) and len(ed["speaker_notes"].strip()) >= 14:
-                    cand_note = TextGuard.compact(ed["speaker_notes"])
-                    vis = " ".join([sl.action_title, sl.subtitle] + sl.bullets)
-                    if TextGuard.max_cjk_overlap(cand_note, vis) < 12 and TextGuard.ngram_jaccard(cand_note, vis, n=4) < 0.42:
-                        sl.speaker_notes = cand_note
-                        changed = True
+                if isinstance(rs.get("action_title"), str) and len(rs["action_title"].strip()) >= 6:
+                    sl.action_title = TextGuard.trim_at_boundary(rs["action_title"], 108)
+                if isinstance(rs.get("bullets"), list) and rs["bullets"]:
+                    sl.bullets = [TextGuard.trim_at_boundary(str(b), 128) for b in rs["bullets"][:4] if str(b).strip()]
+        for sl in base_plan.slides:
+            if not sl.preserve_untouched and sl.slide_no in notes_map:
+                sl.speaker_notes = cls._ensure_isolated_note(notes_map[sl.slide_no], sl, base_plan.language)
+        return base_plan, "untouched_preserved_with_slots", f"untouched={base_plan.untouched_slide_indices}"
 
-        status = "overlay_merged" if changed else "preserved_turn1"
-        sz = overlay_path.stat().st_size
-        detail = f"bytes={sz},cap={OVERLAY_BYTE_CAP}"
-        return plan, status, detail
+    @staticmethod
+    def _resolve_table_slot(rs: Dict[str, Any], bundle: InputBundle) -> Optional[Dict[str, Any]]:
+        """Resolves table_csv or inline table dict while conserving 100% of source CSV columns."""
+        t_ref = rs.get("table_csv")
+        t_obj = rs.get("table")
+        ex_kind = str(rs.get("exhibit_kind") or "").strip().lower()
+
+        def _find_matching_table(hint: str) -> Optional[ExtractedTable]:
+            if not bundle.tables:
+                return None
+            hlow = hint.lower()
+            for t in bundle.tables:
+                if t.source_file.lower() in hlow or t.table_id.lower() == hlow or Path(t.source_file).stem.lower() in hlow:
+                    return t
+            # Prefer CSV/TSV file with maximum columns
+            ordered = sorted(bundle.tables, key=lambda t: (t.source_file.lower().endswith((".csv", ".tsv")), len(t.headers), len(t.rows)), reverse=True)
+            return ordered[0]
+
+        if isinstance(t_ref, str) and t_ref.strip() and t_ref.strip().lower() not in ("none", "null"):
+            matched = _find_matching_table(t_ref.strip())
+            if matched is not None:
+                return {
+                    "caption": matched.caption,
+                    "headers": [TextGuard.trim_at_boundary(h, 30) for h in matched.headers[:8]],
+                    "rows": [[TextGuard.trim_at_boundary(c, 30) for c in r[:8]] for r in matched.rows[:8]],
+                }
+
+        if isinstance(t_obj, dict):
+            hdrs = [TextGuard.compact(str(h)) for h in (t_obj.get("headers") or []) if str(h).strip()]
+            rows = [[TextGuard.compact(str(c)) for c in r] for r in (t_obj.get("rows") or []) if isinstance(r, list) and any(str(c).strip() for c in r)]
+            if hdrs and rows:
+                # If LLM dropped columns vs source CSV table of same row count, upgrade cleanly to 100% columns!
+                src_tbl = _find_matching_table(str(t_obj.get("caption") or ""))
+                if src_tbl is not None and len(hdrs) < len(src_tbl.headers) and len(src_tbl.headers) <= 8:
+                    return {
+                        "caption": str(t_obj.get("caption") or src_tbl.caption),
+                        "headers": [TextGuard.trim_at_boundary(h, 30) for h in src_tbl.headers[:8]],
+                        "rows": [[TextGuard.trim_at_boundary(c, 30) for c in r[:8]] for r in src_tbl.rows[:8]],
+                    }
+                norm_rows = [r[: len(hdrs)] + [""] * max(0, len(hdrs) - len(r)) for r in rows[:8]]
+                return {"caption": str(t_obj.get("caption") or "Table 1"), "headers": hdrs[:8], "rows": norm_rows}
+
+        if ex_kind == "data_table" and bundle.tables:
+            matched = _find_matching_table("")
+            if matched is not None:
+                return {
+                    "caption": matched.caption,
+                    "headers": [TextGuard.trim_at_boundary(h, 30) for h in matched.headers[:8]],
+                    "rows": [[TextGuard.trim_at_boundary(c, 30) for c in r[:8]] for r in matched.rows[:8]],
+                }
+        return None
+
+    @staticmethod
+    def _resolve_chart_slot(rs: Dict[str, Any], bundle: InputBundle) -> Optional[Dict[str, Any]]:
+        """Validates chart_spec / chart enforcing strict single-unit homogeneity on the value axis."""
+        raw_c = rs.get("chart_spec") if isinstance(rs.get("chart_spec"), dict) else (rs.get("chart") if isinstance(rs.get("chart"), dict) else None)
+        if not isinstance(raw_c, dict):
+            return None
+        cats = [TextGuard.trim_at_boundary(str(c), 26) for c in (raw_c.get("categories") or []) if str(c).strip()][:6]
+        raw_series = raw_c.get("series") or []
+        if len(cats) < 2 or not isinstance(raw_series, list) or not raw_series:
+            return None
+
+        default_unit = TextGuard.compact(str(raw_c.get("y_unit") or raw_c.get("unit") or ""))
+        parsed_series: List[Dict[str, Any]] = []
+        for ser in raw_series[:4]:
+            if not isinstance(ser, dict):
+                continue
+            vals: List[float] = []
+            for v in (ser.get("values") or [])[: len(cats)]:
+                fv = _parse_float_token(str(v))
+                if fv is not None:
+                    vals.append(fv)
+            if len(vals) == len(cats):
+                u = TextGuard.compact(str(ser.get("unit") or default_unit or "value"))
+                parsed_series.append(
+                    {
+                        "name": TextGuard.trim_at_boundary(str(ser.get("name") or "Metric"), 26),
+                        "unit": u,
+                        "values": vals,
+                    }
+                )
+        if not parsed_series:
+            return None
+
+        # Enforce strict single-unit homogeneity across plotted series!
+        by_unit: Dict[str, List[Dict[str, Any]]] = {}
+        for s in parsed_series:
+            by_unit.setdefault(s["unit"].lower(), []).append(s)
+        best_grp = sorted(by_unit.values(), key=lambda g: len(g), reverse=True)[0][:3]
+        y_unit = best_grp[0]["unit"] or default_unit or "value"
+        title = TextGuard.trim_at_boundary(str(raw_c.get("title") or rs.get("action_title") or "Quantitative Comparison"), 84)
+        return {
+            "title": title,
+            "chart_type": str(raw_c.get("chart_type") or "column_clustered"),
+            "categories": cats,
+            "y_unit": y_unit,
+            "source_ref": str(raw_c.get("source_ref") or rs.get("exhibit_ref") or (bundle.tables[0].caption if bundle.tables else "Table 1")),
+            "series": best_grp,
+        }
+
+    @staticmethod
+    def _ground_slide_evidence(
+        rs: Dict[str, Any],
+        role: str,
+        action_title: str,
+        bullets: Sequence[str],
+        para_by_id: Dict[str, SourceParagraph],
+        ms_paras: Sequence[SourceParagraph],
+        ord_idx: int,
+    ) -> List[Dict[str, Any]]:
+        """Verifies LLM verbatim quotes against source paragraphs and guarantees complete verbatim sentences."""
+        ev_out: List[Dict[str, Any]] = []
+        seen_pids: set[str] = set()
+
+        def _snap_quote_in_para(cand_q: str, para: SourceParagraph) -> str:
+            cq = TextGuard.compact(cand_q)
+            if cq and len(cq) >= 12 and cq.lower() in para.text.lower():
+                pos = para.text.lower().find(cq.lower())
+                return para.text[pos : pos + len(cq)]
+            # Try matching best complete sentence inside para
+            sents = _split_sentences(para.text)
+            if cq and sents:
+                best_s = max(sents, key=lambda s: difflib.SequenceMatcher(None, cq.lower(), s.lower()).ratio())
+                if best_s in para.text:
+                    return best_s
+            return _verbatim_quote_from(para, cq or action_title)["quote"]
+
+        def _is_tabular_para(para: SourceParagraph) -> bool:
+            return (
+                para.section_hint == "table_data"
+                or para.source_file.lower().endswith((".csv", ".tsv", ".xlsx"))
+                or para.text.startswith("Data table ")
+            )
+
+        has_real_ms = any(not _is_tabular_para(p) for p in ms_paras)
+
+        def _fidelity_for(para: SourceParagraph, quote_txt: str) -> str:
+            if _is_tabular_para(para) or quote_txt.startswith("Data table "):
+                return "tabular_extract"
+            return "verbatim"
+
+        # 1. Explicit evidence[] list
+        raw_ev = rs.get("evidence")
+        if isinstance(raw_ev, list):
+            for e in raw_ev[:2]:
+                if not isinstance(e, dict):
+                    continue
+                pid = str(e.get("paragraph_id") or "").strip().upper()
+                q_raw = str(e.get("quote") or "").strip()
+                para = para_by_id.get(pid)
+                if para is not None and has_real_ms and _is_tabular_para(para):
+                    para = None
+                if para is None and q_raw:
+                    qlow = TextGuard.compact(q_raw).lower()
+                    para = next((p for p in ms_paras if qlow and qlow in p.text.lower()), None)
+                if para is not None and para.pid not in seen_pids:
+                    seen_pids.add(para.pid)
+                    snapped = _snap_quote_in_para(q_raw, para)
+                    ev_out.append(
+                        {
+                            "paragraph_id": para.pid,
+                            "page": para.page,
+                            "source_id": para.source_file,
+                            "quote": snapped,
+                            "fidelity": _fidelity_for(para, snapped),
+                        }
+                    )
+
+        # 2. Flat paragraph_ids[] + verbatim_quote field (Paradigm 1 primary schema)
+        pids_raw = rs.get("paragraph_ids") or rs.get("paragraph_id") or []
+        if isinstance(pids_raw, str):
+            pids_raw = [pids_raw]
+        vq_raw = str(rs.get("verbatim_quote") or "").strip()
+        if isinstance(pids_raw, list):
+            for pid_item in pids_raw[:2]:
+                pid = str(pid_item).strip().upper()
+                para = para_by_id.get(pid)
+                if para is not None and has_real_ms and _is_tabular_para(para):
+                    para = None
+                if para is not None and para.pid not in seen_pids:
+                    seen_pids.add(para.pid)
+                    snapped = _snap_quote_in_para(vq_raw, para)
+                    ev_out.append(
+                        {
+                            "paragraph_id": para.pid,
+                            "page": para.page,
+                            "source_id": para.source_file,
+                            "quote": snapped,
+                            "fidelity": _fidelity_for(para, snapped),
+                        }
+                    )
+
+        # 3. Backstop if LLM omitted or mistyped paragraph ID (or cited synthetic CSV row when manuscript exists)
+        if not ev_out and ms_paras:
+            focus = vq_raw or action_title or (bullets[0] if bullets else "")
+            fl = TextGuard.compact(focus).lower()
+            matched_p = next((p for p in ms_paras if fl and len(fl) >= 12 and fl in p.text.lower()), None)
+            if matched_p is None:
+                matched_p = next((p for p in ms_paras if p.section_hint == role), None)
+            if matched_p is None:
+                matched_p = ms_paras[min(ord_idx - 1, len(ms_paras) - 1)]
+            snapped = _snap_quote_in_para(vq_raw, matched_p)
+            ev_out.append(
+                {
+                    "paragraph_id": matched_p.pid,
+                    "page": matched_p.page,
+                    "source_id": matched_p.source_file,
+                    "quote": snapped,
+                    "fidelity": _fidelity_for(matched_p, snapped),
+                }
+            )
+        return ev_out
+
+    @staticmethod
+    def _scrub_ungrounded_claims(text: str, source_corpus: str, has_bar_chart: bool, lang: str) -> str:
+        """Defense-in-depth honesty firewall: decimal/filename-safe, sentence-disclaimer-preserving, and 100% idempotent."""
+        out = TextGuard.compact(text)
+        if not out:
+            return out
+        src_low = (source_corpus or "").lower()
+
+        # 1. Correct bar-chart vs line-chart mislabeling unconditionally on native <c:barChart> slides
+        if has_bar_chart:
+            out = re.sub(r"重绘折线图?", "重绘柱状图", out)
+            out = re.sub(r"折线图|折线", "柱状图", out)
+            out = re.sub(r"\b(?:redrawn\s+)?line\s+(?:chart|plot|graph)\b", "grouped bar chart", out, flags=re.I)
+
+        # Mask decimals (2.5, 74.0), abbreviations (Fig., et al.), and filenames (.png, .csv, .md) so sentence splitting NEVER injects spaces inside them!
+        _ext_mask_re = re.compile(r"\.(?=(?:png|jpe?g|webp|svg|csv|tsv|xlsx|pptx?|potx|pdf|md|json|txt|py)\b)", re.I)
+        masked = _DECIMAL_DOT_RE.sub(_DOT_MASK, out)
+        masked = _ABBREV_DOT_RE.sub(lambda m: m.group(1) + _DOT_MASK, masked)
+        masked = _NUM_HEADING_RE.sub(lambda m: m.group(1) + _DOT_MASK, masked)
+        masked = _ext_mask_re.sub(_DOT_MASK, masked)
+
+        disclaimer_re = re.compile(
+            r"sd\s*/\s*sem|sem\s*/\s*sd|not\s+specified|unspecified|does\s+not\s+(?:state|define|report|specify|mention)"
+            r"|not\s+(?:define|report|stated|defined|reported|mentioned|given)|says\s+none\s+of\s+that|do\s+not\s+(?:claim|assume|guess|invent)"
+            r"|whether\b|未标注|未说明|未定义|未报告|未明确|未提及|未给出|切勿声称|不可臆断|还是|误差定义|不确定度定义"
+            r"|reported\s+mean\s*±\s*uncertainty\s+range|原文所列均值±误差区间",
+            re.I,
+        )
+        has_jv_in_src = bool(re.search(r"j[\-–—]v|电流[\-–—]电压|伏安特性|current[\-\s]voltage", src_low))
+        has_rs_in_src = bool(re.search(r"串联电阻|并联电阻|series\s+resistance|shunt\s+resistance", src_low))
+        has_knee_in_src = bool(re.search(r"拐点|膝点|knee|inflection", src_low))
+        has_sd_in_src = bool(re.search(r"标准差|标准误差|\bsd\b|\bsem\b|standard\s+deviation|standard\s+error", src_low))
+        has_enc_in_src = bool(re.search(r"封装方式|封装工艺|封装胶膜|同批次封装|identical\s+encapsulation|same\s+encapsulation", src_low))
+        repl_sd = "原文所列均值±误差区间（未说明统计定义）" if lang == "zh" else "reported mean ± uncertainty range (unspecified in source)"
+
+        # Split strictly on sentence terminators (ASCII '.' MUST be followed by whitespace, never bare '.')
+        parts = re.split(r"(?<=[。！？!?;；])\s*|(?<=\.)\s+", masked)
+        rebuilt: List[str] = []
+        for raw_seg in parts:
+            seg = raw_seg.replace(_DOT_MASK, ".").strip()
+            if not seg:
+                continue
+            # Preserve honest Q&A / methodological disclaimers untouched!
+            if disclaimer_re.search(seg):
+                rebuilt.append(seg)
+                continue
+            cur = seg
+            if not has_jv_in_src:
+                cur = re.sub(
+                    r"(?:Fig\.?\s*2[Aa]?\s*[：:]\s*)?(?:J[\-–—]V|电流[\-–—]电压|伏安特性)\s*(?:曲线|特性曲线|图)?",
+                    "原文实测性能对比图" if lang == "zh" else "experimental performance figure",
+                    cur,
+                    flags=re.I,
+                )
+                cur = re.sub(r"\bJ[\-–—]V\s+(?:curve|curves|plot|characteristic)s?\b", "experimental performance figure", cur, flags=re.I)
+            if not has_rs_in_src:
+                cur = re.sub(r"[，,;；、]?\s*[^，。；,;.]*(?:串联电阻|并联电阻|series\s+resistance|shunt\s+resistance)[^，。；,;.]*", "", cur, flags=re.I)
+            if not has_knee_in_src:
+                cur = re.sub(r"[，,;；、]?\s*[^，。；,;.]*(?:拐点更方|拐点|更方正|膝点|curve\s+knee|inflection\s+point)[^，。；,;.]*", "", cur, flags=re.I)
+            if not has_sd_in_src:
+                cur = re.sub(r"(?:均值[与和±]?\s*)?(?:一倍|1\s*倍)?标准(?:差|误差)", repl_sd, cur)
+                cur = re.sub(
+                    r"(?:mean\s*(?:and|±|\+/-)\s*)?(?:±\s*)?(?:1\s*SD|one\s+standard\s+deviation|\bSEM\b|\bSD\b)",
+                    repl_sd,
+                    cur,
+                    flags=re.I,
+                )
+            if not has_enc_in_src:
+                cur = re.sub(
+                    r"[，,;；]?\s*[^，。；,;.]*(?:封装方式[^，。；,;.]*一致|封装工艺[^，。；,;.]*一致|相同封装|同批次封装|identical\s+encapsulation|same\s+encapsulation)[^，。；,;.]*",
+                    "",
+                    cur,
+                    flags=re.I,
+                )
+            cur = re.sub(r"([，,；;])\s*([，,；;。\.])", r"\2", cur)
+            cur = re.sub(r"^[，,；;、\s]+", "", cur).strip()
+            if cur:
+                rebuilt.append(cur)
+
+        joiner = " " if lang == "en" else ""
+        res = joiner.join(rebuilt)
+        res = re.sub(r"([，,；;])\s*([，,；;。\.])", r"\2", res)
+        return TextGuard.compact(res)
+
+    @staticmethod
+    def _ensure_isolated_note(note_text: str, sl: SlideBlueprint, lang: str) -> str:
+        """Verifies C03 speaker-note isolation without discarding substantive LLM commentary."""
+        vis = " ".join([sl.action_title, sl.subtitle] + sl.bullets)
+        clean = TextGuard.compact(note_text)
+        if TextGuard.max_cjk_overlap(clean, vis) < 12 and TextGuard.ngram_jaccard(clean, vis, n=4) < 0.44:
+            return clean
+        # Keep only non-echoing sentences from the LLM's rich speaker note
+        sents = _split_sentences(clean)
+        kept = [
+            s for s in sents
+            if TextGuard.max_cjk_overlap(s, vis) < 12 and TextGuard.ngram_jaccard(s, vis, n=4) < 0.44
+        ]
+        if kept and len(" ".join(kept)) >= 24:
+            return TextGuard.compact(" ".join(kept))
+        return NaturalScriptComposer.compose(sl.slide_no, max(6, sl.slide_no), sl, None, lang, 10, "academic audience")

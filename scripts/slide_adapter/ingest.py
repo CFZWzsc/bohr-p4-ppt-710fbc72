@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .schema import (
     CANVAS_16X9_CX,
     CANVAS_16X9_CY,
+    CHUNK_BYTE_CAP,
     XML_NS,
     BoxEmu,
     ColorMath,
@@ -46,6 +47,27 @@ _SECTION_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 )
 
 _UNIT_HEADER_RE = re.compile(r"[\(\[（【]\s*([^)\]）】]{1,24})\s*[\)\]）】]")
+_SUFFIX_UNIT_MAP: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?:^|_)wt_pct$", re.I), "wt%"),
+    (re.compile(r"(?:^|_)vol_pct$", re.I), "vol%"),
+    (re.compile(r"(?:^|_)pct$", re.I), "%"),
+    (re.compile(r"(?:^|_)mA_cm2$", re.I), "mA/cm2"),
+    (re.compile(r"(?:^|_)mg_cm2$", re.I), "mg/cm2"),
+    (re.compile(r"(?:^|_)mAh_g$", re.I), "mAh/g"),
+    (re.compile(r"(?:^|_)dB_m$", re.I), "dB/m"),
+    (re.compile(r"(?:^|_)dB_cm$", re.I), "dB/cm"),
+    (re.compile(r"(?:^|_)nm_K$", re.I), "nm/K"),
+    (re.compile(r"(?:^|_)mV$", re.I), "mV"),
+    (re.compile(r"(?:^|_)V$"), "V"),
+    (re.compile(r"(?:^|_)eV$"), "eV"),
+    (re.compile(r"(?:^|_)nm$", re.I), "nm"),
+    (re.compile(r"(?:^|_)um$", re.I), "um"),
+    (re.compile(r"(?:^|_)GHz$", re.I), "GHz"),
+    (re.compile(r"(?:^|_)K$"), "K"),
+    (re.compile(r"(?:^|_)h$"), "h"),
+)
+_FIG_CITE_RE = re.compile(r"(?:\bFig(?:ure)?\.?\s*|图\s*)0*(\d+)", re.I)
+_IMG_NUM_RE = re.compile(r"(?:fig(?:ure)?|图)[_\-\s]*0*(\d+)", re.I)
 _SLIDE_RANGE_RE = re.compile(r"(\d{1,2})\s*(?:[-–—~到至]\s*(\d{1,2}))?\s*(?:slides?|pages?|页|张)", re.I)
 _DURATION_RE = re.compile(r"(\d{1,2})\s*(?:-?\s*min(?:ute)?s?|分钟)", re.I)
 _UNTOUCHED_RE = re.compile(
@@ -81,6 +103,8 @@ class InputBundle:
     images: List[ImageAsset]
     source_files: Dict[str, List[str]] = field(default_factory=dict)
     diagnostics: List[str] = field(default_factory=list)
+    chunk_files: List[str] = field(default_factory=list)
+    missing_referenced_figures: List[str] = field(default_factory=list)
 
 
 def _xml_tag(prefix: str, local: str) -> str:
@@ -495,7 +519,7 @@ class CorpusHarvester:
         tpl_path, start_path = self._classify_decks(case_data, input_root)
         tpl_profile = TemplateProfiler.inspect(tpl_path)
 
-        extracted_dir = work_dir / "extracted_figures"
+        extracted_dir = work_dir / "p710_figures"
         extracted_dir.mkdir(parents=True, exist_ok=True)
 
         paragraphs: List[SourceParagraph] = []
@@ -522,10 +546,10 @@ class CorpusHarvester:
         # Also ingest inline material fields inside case.json if present
         self._harvest_inline_case_fields(case_data, paragraphs)
 
-        # Optional OCR handoff file
-        ocr_file = work_dir / "material_text.txt"
+        # Optional OCR handoff file (package-unique name)
+        ocr_file = work_dir / "p710_ocr_handoff.txt"
         if ocr_file.is_file():
-            self._ingest_plain_text(ocr_file.read_text(encoding="utf-8", errors="replace"), "material_text.txt", paragraphs, tables)
+            self._ingest_plain_text(ocr_file.read_text(encoding="utf-8", errors="replace"), "p710_ocr_handoff.txt", paragraphs, tables)
 
         if not paragraphs and not images and not tables and not starting_slides:
             if input_state == "ok":
@@ -546,10 +570,12 @@ class CorpusHarvester:
         duration_min = self._parse_duration(case_data, task_text)
         audience = self._parse_audience(case_data, task_text, language)
         untouched = self._parse_untouched_indices(case_data, task_text)
+        missing_figs = self._detect_missing_figures(paragraphs, images)
 
-        self._write_source_corpus(work_dir / "source_clean_text.txt", paragraphs)
+        self._write_source_corpus(work_dir / "p710_corpus.txt", paragraphs, tables)
+        chunk_files = self._write_manuscript_chunks(work_dir, paragraphs, tables)
         self._write_inventory(
-            work_dir / "template_inventory.json",
+            work_dir / "p710_master_spec.json",
             topo,
             input_state,
             case_id,
@@ -562,6 +588,8 @@ class CorpusHarvester:
             images,
             source_files,
             untouched,
+            missing_figs,
+            chunk_files,
             diags,
         )
 
@@ -590,6 +618,8 @@ class CorpusHarvester:
             images=images,
             source_files=source_files,
             diagnostics=diags,
+            chunk_files=chunk_files,
+            missing_referenced_figures=missing_figs,
         )
 
     @staticmethod
@@ -651,12 +681,12 @@ class CorpusHarvester:
                     return c
             return None
 
-        for tk in ("template", "template_path", "target_template", "pptx_template", "potx_template"):
+        for tk in ("template", "template_file", "template_path", "target_template", "pptx_template", "potx_template"):
             hit = _resolve_ref(case_data.get(tk))
             if hit is not None:
                 tpl = hit
                 break
-        for sk in ("starting_deck", "source_deck", "initial_deck", "existing_deck", "draft_deck", "input_deck"):
+        for sk in ("starting_deck", "starting_deck_file", "source_deck", "initial_deck", "existing_deck", "draft_deck", "input_deck"):
             hit = _resolve_ref(case_data.get(sk))
             if hit is not None:
                 start = hit
@@ -705,8 +735,8 @@ class CorpusHarvester:
             source_files["decks"].append(tpl_path.name)
         if start_path is not None:
             source_files["decks"].append(start_path.name)
-            self._ingest_starting_deck(start_path, extracted_dir, paragraphs, images, starting_slides)
 
+        table_files: List[Path] = []
         for fp in all_files:
             if case_path is not None and fp.resolve() == case_path.resolve():
                 continue
@@ -730,7 +760,7 @@ class CorpusHarvester:
                 self._ingest_docx(fp, paragraphs, tables, diags)
             elif ext in _TABLE_EXTS:
                 source_files["tables"].append(fp.name)
-                self._ingest_table_file(fp, tables, paragraphs, diags)
+                table_files.append(fp)
             elif ext in _IMAGE_EXTS:
                 source_files["images"].append(fp.name)
                 w, h = self._probe_image_dims(fp)
@@ -744,6 +774,14 @@ class CorpusHarvester:
                         source_origin="input_file",
                     )
                 )
+
+        # Ingest table files after primary manuscripts so P001..P0NN remain clean manuscript prose
+        for tfp in table_files:
+            self._ingest_table_file(tfp, tables, paragraphs, diags)
+
+        # Ingest starting deck after primary manuscripts (preserving slides + embedded figures)
+        if start_path is not None:
+            self._ingest_starting_deck(start_path, extracted_dir, paragraphs, images, starting_slides)
 
     def _harvest_inline_case_fields(self, case_data: Dict[str, Any], paragraphs: List[SourceParagraph]) -> None:
         for key in ("paper_text", "manuscript", "abstract", "source_text", "content", "material"):
@@ -842,6 +880,12 @@ class CorpusHarvester:
                 hints[idx] = m.group(1).strip()
             elif "%" in h:
                 hints[idx] = "%"
+            else:
+                h_clean = h.strip()
+                for pat, unit_lbl in _SUFFIX_UNIT_MAP:
+                    if pat.search(h_clean):
+                        hints[idx] = unit_lbl
+                        break
         return hints
 
     def _ingest_pdf(
@@ -1002,12 +1046,14 @@ class CorpusHarvester:
 
         if len(rows_raw) >= 2 and len(rows_raw[0]) >= 2:
             headers = tuple(rows_raw[0])
-            rows = tuple(tuple(r[: len(headers)] + [""] * max(0, len(headers) - len(r))) for r in rows_raw[1:25])
+            rows = tuple(tuple(r[: len(headers)] + [""] * max(0, len(headers) - len(r))) for r in rows_raw[1:40])
             tid = f"T{len(tables) + 1:02d}"
             tables.append(ExtractedTable(tid, f"Table {len(tables) + 1} ({fp.stem})", fp.name, headers, rows, self._detect_header_units(headers)))
-            # Add concise verbatim textual summary line so table figures are also verifiable quotes!
-            summary_rows = "; ".join(f"{r[0]}: " + ", ".join(f"{headers[k]}={r[k]}" for k in range(1, min(len(headers), 4))) for r in rows[:5])
-            self._append_paragraph(paragraphs, fp.name, 1, f"Data table {fp.name} ({', '.join(headers)}): {summary_rows}")
+            # Only append raw CSV rows when no primary manuscript paragraphs exist; never synthesize "Data table ..." prose
+            has_primary_ms = any(p.section_hint not in ("table_data", "legacy_draft") for p in paragraphs)
+            if not has_primary_ms:
+                raw_csv_lines = [",".join(headers)] + [",".join(r) for r in rows[:8]]
+                self._append_paragraph(paragraphs, fp.name, 1, " | ".join(raw_csv_lines), forced_hint="table_data")
 
     @staticmethod
     def _read_xlsx_rows(fp: Path, diags: List[str]) -> List[List[str]]:
@@ -1088,7 +1134,8 @@ class CorpusHarvester:
                     )
                     joined = " ".join(texts)
                     if len(joined) >= 12:
-                        self._append_paragraph(paragraphs, deck_path.name, sno, joined)
+                        has_ms = any(p.section_hint not in ("table_data", "legacy_draft") for p in paragraphs)
+                        self._append_paragraph(paragraphs, deck_path.name, sno, joined, forced_hint=("legacy_draft" if has_ms else None))
                 # Extract embedded media from starting deck
                 for mpart in sorted(n for n in names if n.startswith("ppt/media/")):
                     ext = Path(mpart).suffix.lower()
@@ -1145,12 +1192,19 @@ class CorpusHarvester:
         explicit = case_data.get("target_slides") or case_data.get("slide_count")
         if isinstance(explicit, int) and 3 <= explicit <= 14:
             return explicit, explicit, explicit
+        sr = case_data.get("slide_count_range")
+        if isinstance(sr, list) and len(sr) >= 2:
+            lo = max(3, min(12, _parse_int(sr[0], 6)))
+            hi = max(lo, min(14, _parse_int(sr[1], 8)))
+            wanted = 8 if (table_n > 0 and img_n > 0) else (7 if (table_n > 0 or img_n > 0 or para_n >= 6) else 6)
+            ideal = min(hi, max(lo, max(6 if hi >= 6 else lo, wanted)))
+            return lo, hi, ideal
         m = _SLIDE_RANGE_RE.search(task_text)
         if m:
             lo = max(3, min(12, _parse_int(m.group(1), 6)))
             hi = max(lo, min(14, _parse_int(m.group(2), lo) if m.group(2) else lo))
             wanted = 8 if (table_n > 0 and img_n > 0) else (7 if (table_n > 0 or img_n > 0 or para_n >= 7) else 6)
-            ideal = min(hi, max(lo, wanted))
+            ideal = min(hi, max(lo, max(6 if hi >= 6 else lo, wanted)))
             return lo, hi, ideal
         ideal = 8 if (table_n > 0 and img_n > 0) else (7 if (table_n > 0 or img_n > 0 or para_n >= 7) else 6)
         return 6, 8, ideal
@@ -1197,9 +1251,88 @@ class CorpusHarvester:
         return sorted(out)
 
     @staticmethod
-    def _write_source_corpus(path: Path, paragraphs: Sequence[SourceParagraph]) -> None:
+    def _detect_missing_figures(paragraphs: Sequence[SourceParagraph], images: Sequence[ImageAsset]) -> List[str]:
+        avail_nums: set[str] = set()
+        for im in images:
+            m = _IMG_NUM_RE.search(im.filename)
+            if m:
+                avail_nums.add(m.group(1))
+        missing: List[str] = []
+        for p in paragraphs:
+            if p.section_hint in ("table_data", "legacy_draft"):
+                continue
+            for m in _FIG_CITE_RE.finditer(p.text):
+                fn = m.group(1)
+                lbl = f"Fig. {fn}"
+                if fn not in avail_nums and lbl not in missing:
+                    missing.append(lbl)
+        return missing
+
+    @staticmethod
+    def _write_source_corpus(path: Path, paragraphs: Sequence[SourceParagraph], tables: Sequence[ExtractedTable]) -> None:
         lines = [f"[{p.pid} p.{p.page} {p.source_file}] {p.text}" for p in paragraphs]
+        for t in tables:
+            lines.append(f"[{t.table_id} {t.source_file}] " + " | ".join(t.headers))
+            for r in t.rows:
+                lines.append(f"[{t.table_id} row] " + " | ".join(r))
         FileCodec.write_text_lf(path, "\n".join(lines) + ("\n" if lines else ""))
+
+    @staticmethod
+    def _write_manuscript_chunks(
+        work_dir: Path,
+        paragraphs: Sequence[SourceParagraph],
+        tables: Sequence[ExtractedTable],
+    ) -> List[str]:
+        """Splits extracted manuscript paragraphs & full unrounded tables into <= 5,800 B chunks preserving exact P001..P0NN IDs."""
+        for old in work_dir.glob("p710_chunk_*.md"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+        blocks: List[str] = []
+        for p in paragraphs:
+            tag = f"[{p.pid}] ({p.source_file}, p.{p.page}, role={p.section_hint})"
+            blocks.append(f"### {tag}\n{p.text}\n")
+        for t in tables:
+            md_lines = [
+                f"### [{t.table_id}] {t.caption} ({t.source_file}, {len(t.headers)} cols x {len(t.rows)} rows)",
+                "| " + " | ".join(t.headers) + " |",
+                "| " + " | ".join("---" for _ in t.headers) + " |",
+            ]
+            for r in t.rows:
+                md_lines.append("| " + " | ".join(r) + " |")
+            blocks.append("\n".join(md_lines) + "\n")
+
+        if not blocks:
+            c1 = work_dir / "p710_chunk_01.md"
+            FileCodec.write_text_lf(c1, "# Extracted Source Chunk 01\n\n(No source paragraphs extracted.)\n")
+            return ["/app/work/p710_chunk_01.md"]
+
+        chunks: List[str] = []
+        cur_parts: List[str] = []
+        cur_bytes = 64
+        for blk in blocks:
+            b_sz = len(blk.encode("utf-8")) + 2
+            if cur_parts and cur_bytes + b_sz > CHUNK_BYTE_CAP:
+                c_idx = len(chunks) + 1
+                fname = f"p710_chunk_{c_idx:02d}.md"
+                hdr = f"# Extracted Source Chunk {c_idx:02d}\n\n"
+                FileCodec.write_text_lf(work_dir / fname, hdr + "\n".join(cur_parts))
+                chunks.append(f"/app/work/{fname}")
+                cur_parts = [blk]
+                cur_bytes = 64 + b_sz
+            else:
+                cur_parts.append(blk)
+                cur_bytes += b_sz
+
+        if cur_parts:
+            c_idx = len(chunks) + 1
+            fname = f"p710_chunk_{c_idx:02d}.md"
+            hdr = f"# Extracted Source Chunk {c_idx:02d}\n\n"
+            FileCodec.write_text_lf(work_dir / fname, hdr + "\n".join(cur_parts))
+            chunks.append(f"/app/work/{fname}")
+        return chunks
 
     @staticmethod
     def _write_inventory(
@@ -1216,6 +1349,8 @@ class CorpusHarvester:
         images: Sequence[ImageAsset],
         source_files: Dict[str, List[str]],
         untouched: Sequence[int],
+        missing_figs: Sequence[str],
+        chunk_files: Sequence[str],
         diags: Sequence[str],
     ) -> None:
         payload = {
@@ -1228,27 +1363,39 @@ class CorpusHarvester:
                 "external_template": tpl.source_path is not None,
                 "is_potx": tpl.is_potx,
                 "sha256": tpl.sha256,
-                "master_sha256": tpl.master_sha256,
-                "theme_sha256": tpl.theme_sha256,
-                "canvas_emu": {"cx": tpl.canvas_cx, "cy": tpl.canvas_cy, "type": tpl.sldsz_type},
+                "master_xml_sha256": tpl.master_sha256,
+                "theme_xml_sha256": tpl.theme_sha256,
+                "canvas_emu": {
+                    "cx": tpl.canvas_cx,
+                    "cy": tpl.canvas_cy,
+                    "aspect_ratio": round(tpl.canvas_cx / float(max(1, tpl.canvas_cy)), 4),
+                    "type": tpl.sldsz_type,
+                },
                 "screen4x3_conflict": tpl.screen4x3_conflict,
                 "layouts_count": len(tpl.layouts),
                 "layouts": [
                     {
-                        "index": l.layout_index,
+                        "layout_idx": l.layout_index,
                         "name": l.layout_name,
                         "category": l.category,
-                        "slots": [{"idx": s.idx, "type": s.ph_type, "box": s.box.as_dict()} for s in l.slots],
+                        "placeholders": [
+                            {"idx": s.idx, "type": s.ph_type, "name": s.name, "bounds": s.box.as_dict()}
+                            for s in l.slots
+                        ],
                     }
                     for l in tpl.layouts
                 ],
-                "palette": {
+                "theme_palette": {
                     "bg": tpl.palette.bg_hex,
                     "text": tpl.palette.text_hex,
                     "accent1": tpl.palette.accent1_hex,
                     "accent2": tpl.palette.accent2_hex,
+                    "muted": tpl.palette.muted_hex,
+                },
+                "font_hierarchy": {
                     "major_latin": tpl.palette.major_latin,
                     "minor_latin": tpl.palette.minor_latin,
+                    "major_ea": tpl.palette.major_ea,
                     "minor_ea": tpl.palette.minor_ea,
                 },
                 "missing_host_fonts": tpl.missing_host_fonts,
@@ -1258,14 +1405,41 @@ class CorpusHarvester:
                 "filename": start_path.name if start_path else None,
                 "slides_count": len(starting_slides),
                 "untouched_slide_indices": list(untouched),
+                "slides_summary": [
+                    {"slide_no": s.get("slide_no"), "title": s.get("title")} for s in starting_slides[:12]
+                ],
             },
             "paragraphs_count": len(paragraphs),
+            "paragraphs_index": [
+                {"pid": p.pid, "source_file": p.source_file, "page": p.page, "section_hint": p.section_hint, "chars": len(p.text)}
+                for p in paragraphs
+            ],
+            "chunk_files": list(chunk_files),
             "tables_count": len(tables),
+            "tables": [
+                {
+                    "table_id": t.table_id,
+                    "caption": t.caption,
+                    "source_file": t.source_file,
+                    "headers": list(t.headers),
+                    "rows": [list(r) for r in t.rows],
+                    "unit_hints": {str(k): v for k, v in t.unit_hints.items()},
+                }
+                for t in tables
+            ],
             "images_count": len(images),
             "available_figures": [
-                {"filename": im.filename, "width": im.width, "height": im.height, "aspect": im.aspect, "origin": im.source_origin}
+                {
+                    "filename": im.filename,
+                    "width": im.width,
+                    "height": im.height,
+                    "aspect": im.aspect,
+                    "mapped_fig_num": (f"Fig. {m.group(1)}" if (m := _IMG_NUM_RE.search(im.filename)) else None),
+                    "origin": im.source_origin,
+                }
                 for im in images
             ],
+            "missing_referenced_figures": list(missing_figs),
             "source_files": source_files,
             "diagnostics": list(diags),
         }
