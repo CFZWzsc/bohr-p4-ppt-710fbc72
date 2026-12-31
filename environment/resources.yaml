@@ -1,8 +1,8 @@
 schema_version: "1.0"
 skill:
   name: academic-slide-split-adapter
-  version: "4.0.0"
-  architecture: cleanroom-split-turn-4stage
+  version: "4.5.0"
+  architecture: cleanroom-turn1-complete-3step
 entrypoints:
   primary_cli: scripts/adapt_deck_cli.py
 runtime_dependencies:

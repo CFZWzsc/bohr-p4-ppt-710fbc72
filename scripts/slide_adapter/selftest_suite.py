@@ -1,4 +1,4 @@
-"""Self-contained Wave-4 offline verification suite for 4-stage split-turn academic slide adaptation."""
+"""Self-contained Wave-4.5 offline verification suite for 3-step Turn-1-complete academic slide adaptation."""
 
 from __future__ import annotations
 
@@ -363,44 +363,57 @@ def run_all_selftests() -> Tuple[int, List[Dict[str, Any]]]:
         except Exception as exc:
             results.append({"test": name, "passed": False, "error": f"{type(exc).__name__}: {exc}"})
 
-    # T01: Turn-1 extract -> status='partial', chunked <= 6KB, master_spec + brief <= 5.5KB
+    # T01: Turn-1 run-all ALONE (0 LLM turns) -> complete >=6-slide deck, status='answered', chunk <= 6KB, brief <= 4.5KB
     def t01(td: Path) -> None:
         import sys as _sys
 
         cli_dir = str(Path(__file__).resolve().parents[1])
         if cli_dir not in _sys.path:
             _sys.path.insert(0, cli_dir)
-        from adapt_deck_cli import execute_extract
+        from adapt_deck_cli import execute_extract, execute_run_all
 
         cj = _write_rich_case(td / "in", path_contract)
-        ex = execute_extract(cj, None, td / "work", td / "out")
-        assert ex["ok"] is True and ex["stage"] == "extract" and ex["status"] == "partial", ex
-        assert ex["brief_bytes"] <= 5500, ex["brief_bytes"]
+        ex = execute_run_all(cj, None, td / "work", td / "out")
+        assert ex["ok"] is True and ex["stage"] == "run-all" and ex["status"] == "answered", ex
+        assert ex["baseline_complete"] is True and ex["slides"] >= 6 and ex["hard_fails"] == [], ex
+        assert ex["master_byte_identical"] is True and ex["theme_byte_identical"] is True
+        assert ex["brief_bytes"] <= 6500, ex["brief_bytes"]
+        brief_txt = (td / "work" / "p710_brief.md").read_text(encoding="utf-8")
+        assert "Self-contained brief" in brief_txt and "[P002]" in brief_txt and "HARD EXECUTION BUDGET: 8 turns" in brief_txt, brief_txt
         assert "Fig. 1" in ex["missing_referenced_figures"], ex["missing_referenced_figures"]
         assert (td / "work" / "p710_master_spec.json").is_file()
         assert (td / "work" / "p710_run_state.json").is_file()
         assert (td / "work" / "p710_chunk_01.md").is_file()
         assert (td / "work" / "p710_chunk_01.md").stat().st_size <= 6000
-        res1 = json.loads((td / "out" / "result.json").read_text(encoding="utf-8"))
-        assert res1["status"] == "partial", res1
+        assert (td / "out" / "deck.pptx").is_file() and (td / "out" / "deck.pdf").is_file()
+        assert (td / "out" / "mapping-report.md").is_file() and (td / "out" / "speaker-notes.md").is_file()
+        res_raw = (td / "out" / "result.json").read_text(encoding="utf-8")
+        assert 100 <= len(res_raw.encode("utf-8")) <= 20500
+        for bad in _FORBIDDEN_RESIDUES:
+            assert bad not in res_raw, f"forbidden residue {bad!r} in Turn-1 result.json"
+        res1 = json.loads(res_raw)
+        assert res1["status"] == "answered", res1
         mspec = json.loads((td / "work" / "p710_master_spec.json").read_text(encoding="utf-8"))
         assert mspec["template"]["master_xml_sha256"] and mspec["template"]["theme_xml_sha256"]
+        # Legacy extract alias also emits complete status='answered' on Turn 1
+        ex_leg = execute_extract(cj, None, td / "w_leg", td / "o_leg")
+        assert ex_leg["ok"] is True and ex_leg["status"] == "answered" and ex_leg["slides"] >= 6, ex_leg
 
-    # T02: Full 4-stage Split-Turn (extract -> slots + notes -> build-finalize), 100% 6-col CSV, master/theme byte-identical, 0 residues
+    # T02: Full 3-step pipeline (run-all -> polish slots/notes -> finalize), 100% 6-col CSV, master/theme byte-identical, 0 residues
     def t02(td: Path) -> None:
         import sys as _sys
 
         cli_dir = str(Path(__file__).resolve().parents[1])
         if cli_dir not in _sys.path:
             _sys.path.insert(0, cli_dir)
-        from adapt_deck_cli import execute_build_finalize, execute_extract
+        from adapt_deck_cli import execute_finalize, execute_run_all
 
         cj = _write_rich_case(td / "in", path_contract)
-        ex = execute_extract(cj, None, td / "work", td / "out")
-        assert ex["status"] == "partial"
+        ex = execute_run_all(cj, None, td / "work", td / "out")
+        assert ex["ok"] is True and ex["status"] == "answered" and ex["slides"] >= 6
         sp, np = _write_synthetic_split_turn_inputs(td / "work")
         assert sp.stat().st_size <= 10500 and np.stat().st_size <= 10500
-        fin = execute_build_finalize(cj, None, td / "work", td / "out", autofix=True)
+        fin = execute_finalize(cj, None, td / "work", td / "out", autofix=True)
         assert fin["ok"] is True and fin["status"] == "answered", fin
         assert fin["slides"] >= 6 and fin["hard_fails"] == [], fin
         assert fin["master_byte_identical"] is True and fin["theme_byte_identical"] is True
@@ -613,60 +626,78 @@ def run_all_selftests() -> Tuple[int, List[Dict[str, Any]]]:
         summ = ContractPackager().verify_and_package(ctx["bundle"], ctx["plan"], td / "work", td / "out", autofix=True)
         assert "C10" in summ["hard_fails"]
 
-    # T13: Corrupt/missing Turn-3A slots -> graceful non-blocking fallback (rc=0, >=6 slides, status='answered')
+    # T13: Lossless finalize --autofix with missing AND corrupt JSON supplement + direct fallback without Turn-1
     def t13(td: Path) -> None:
         import sys as _sys
 
         cli_dir = str(Path(__file__).resolve().parents[1])
         if cli_dir not in _sys.path:
             _sys.path.insert(0, cli_dir)
-        from adapt_deck_cli import execute_build_finalize, execute_extract
+        from adapt_deck_cli import execute_finalize, execute_run_all
 
         cj = _write_rich_case(td / "in", path_contract, with_template=False)
-        execute_extract(cj, None, td / "work", td / "out")
-        (td / "work" / "p710_slide_slots.json").write_text('{"slides": [broken', encoding="utf-8")
-        fin = execute_build_finalize(cj, None, td / "work", td / "out", autofix=True)
-        assert fin["ok"] is True and fin["status"] == "answered" and fin["slides"] >= 6, fin
-        assert fin["assembly_status"] == "fallback_deterministic"
+        t1 = execute_run_all(cj, None, td / "work", td / "out", autofix=True)
+        assert t1["ok"] is True and t1["status"] == "answered" and t1["slides"] >= 6, t1
+        t1_sha = t1["deck_sha256"]
 
-    # T14: Idempotent repeated build-finalize (3x runs -> zero duplicate unresolved_issues)
+        # (a) Missing supplement -> keeps Turn-1 complete deck intact!
+        fin_miss = execute_finalize(cj, None, td / "work", td / "out", autofix=True)
+        assert fin_miss["ok"] is True and fin_miss["status"] == "answered" and fin_miss["slides"] >= 6, fin_miss
+        assert fin_miss["assembly_status"] == "lossless_baseline_preserved", fin_miss
+        assert fin_miss["deck_sha256"] == t1_sha and fin_miss["stop_recommended"] is True
+
+        # (b) Corrupt JSON supplement -> keeps Turn-1 complete deck intact!
+        (td / "work" / "p710_slide_slots.json").write_text('{"slides": [broken', encoding="utf-8")
+        fin_bad = execute_finalize(cj, None, td / "work", td / "out", autofix=True)
+        assert fin_bad["ok"] is True and fin_bad["status"] == "answered" and fin_bad["slides"] >= 6, fin_bad
+        assert fin_bad["assembly_status"] == "lossless_baseline_preserved", fin_bad
+        assert fin_bad["deck_sha256"] == t1_sha and fin_bad["stop_recommended"] is True
+
+        # (c) Direct finalize without prior Turn-1 output + corrupt slots -> builds deterministic >=6-slide baseline!
+        (td / "w_dir").mkdir(parents=True, exist_ok=True)
+        (td / "w_dir" / "p710_slide_slots.json").write_text("{corrupt", encoding="utf-8")
+        fin_dir = execute_finalize(cj, None, td / "w_dir", td / "o_dir", autofix=True)
+        assert fin_dir["ok"] is True and fin_dir["status"] == "answered" and fin_dir["slides"] >= 6, fin_dir
+        assert fin_dir["assembly_status"] == "fallback_deterministic", fin_dir
+
+    # T14: Idempotent repeated finalize (3x runs -> zero duplicate unresolved_issues)
     def t14(td: Path) -> None:
         import sys as _sys
 
         cli_dir = str(Path(__file__).resolve().parents[1])
         if cli_dir not in _sys.path:
             _sys.path.insert(0, cli_dir)
-        from adapt_deck_cli import execute_build_finalize, execute_extract
+        from adapt_deck_cli import execute_finalize, execute_run_all
 
         cj = _write_rich_case(td / "in", path_contract, with_template=False)
-        execute_extract(cj, None, td / "work", td / "out")
+        execute_run_all(cj, None, td / "work", td / "out")
         _write_synthetic_split_turn_inputs(td / "work")
         counts: List[int] = []
         for _ in range(3):
-            rf = execute_build_finalize(cj, None, td / "work", td / "out", autofix=True)
+            rf = execute_finalize(cj, None, td / "work", td / "out", autofix=True)
             assert rf["ok"] is True and rf["stop_recommended"] is True and rf["next_action"] == "STOP_NOW_AND_RESPOND", rf
             res = json.loads((td / "out" / "result.json").read_text(encoding="utf-8"))
             counts.append(len(res["unresolved_issues"]))
-        assert len(set(counts)) == 1, f"duplicate unresolved_issues across repeated build-finalize: {counts}"
+        assert len(set(counts)) == 1, f"duplicate unresolved_issues across repeated finalize: {counts}"
 
-    # T15: Sandbox grandparent input discovery + persisted p710_run_state.json across extract -> build-finalize
+    # T15: Sandbox grandparent input discovery + persisted p710_run_state.json across run-all -> finalize
     def t15(td: Path) -> None:
         import sys as _sys
 
         cli_dir = str(Path(__file__).resolve().parents[1])
         if cli_dir not in _sys.path:
             _sys.path.insert(0, cli_dir)
-        from adapt_deck_cli import execute_build_finalize, execute_extract
+        from adapt_deck_cli import execute_finalize, execute_run_all
 
         sb_in = td / "sandbox" / "input"
         sb_work = td / "sandbox" / "app" / "work"
         sb_out = td / "sandbox" / "app" / "output"
         _write_rich_case(sb_in, path_contract, with_template=False)
-        ex = execute_extract(None, Path("/input"), sb_work, sb_out)
-        assert ex["ok"] is True and ex["case_id"] == "selftest-photonics-01" and ex["status"] == "partial", ex
+        ex = execute_run_all(None, Path("/input"), sb_work, sb_out)
+        assert ex["ok"] is True and ex["case_id"] == "selftest-photonics-01" and ex["status"] == "answered", ex
         assert (sb_work / "p710_run_state.json").is_file()
         _write_synthetic_split_turn_inputs(sb_work)
-        fin = execute_build_finalize(None, None, sb_work, sb_out, autofix=True)
+        fin = execute_finalize(None, None, sb_work, sb_out, autofix=True)
         assert fin["ok"] is True and fin["case_id"] == "selftest-photonics-01" and fin["status"] == "answered", fin
 
     # T16: Topologies 2 & 3 (/input/input.json, Wenyon C01, dir-only)
@@ -700,19 +731,19 @@ def run_all_selftests() -> Tuple[int, List[Dict[str, Any]]]:
         from adapt_deck_cli import main as cli_main
 
         with _cl.redirect_stdout(_io.StringIO()):
-            rc_m = cli_main(["extract", "--case", str(td / "no_such" / "case.json"), "--work", str(td / "w1"), "--out", str(td / "o1")])
+            rc_m = cli_main(["run-all", "--case", str(td / "no_such" / "case.json"), "--work", str(td / "w1"), "--out", str(td / "o1")])
         assert rc_m == 0
         e_dir = td / "empty_in"
         e_dir.mkdir()
         (e_dir / "case.json").write_text("{}\n", encoding="utf-8")
         with _cl.redirect_stdout(_io.StringIO()):
-            rc_e = cli_main(["build-finalize", "--case", str(e_dir / "case.json"), "--work", str(td / "w2"), "--out", str(td / "o2")])
+            rc_e = cli_main(["finalize", "--case", str(e_dir / "case.json"), "--work", str(td / "w2"), "--out", str(td / "o2")])
         assert rc_e == 0
         c_dir = td / "corrupt_in"
         c_dir.mkdir()
         (c_dir / "case.json").write_text("{broken json", encoding="utf-8")
         with _cl.redirect_stdout(_io.StringIO()):
-            rc_c = cli_main(["build-finalize", "--case", str(c_dir / "case.json"), "--work", str(td / "w3"), "--out", str(td / "o3")])
+            rc_c = cli_main(["finalize", "--case", str(c_dir / "case.json"), "--work", str(td / "w3"), "--out", str(td / "o3")])
         assert rc_c == 0
         for od in (td / "o1", td / "o2", td / "o3"):
             raw = (od / "result.json").read_text(encoding="utf-8")
@@ -721,7 +752,7 @@ def run_all_selftests() -> Tuple[int, List[Dict[str, Any]]]:
     # T18: Flat contract exceptions strictly list[str], never summary prose + custom status enum
     def t18(td: Path) -> None:
         flat_contract = {
-            "status": {"type": "string", "enum": ["success", "partial", "failed"]},
+            "status": {"type": "string", "enum": ["success", "incomplete", "failed"]},
             "editable_source": "",
             "export_artifact": "",
             "exceptions": "",
@@ -948,9 +979,228 @@ def run_all_selftests() -> Tuple[int, List[Dict[str, Any]]]:
         assert len(trimmed) <= 1450 and trimmed.endswith("."), trimmed[-60:]
         assert not trimmed.endswith("The SD/SEM") and "2.5 mg/cm2" in trimmed and "fig2_cycling_stability.png" in trimmed
 
+    # T26: Single-file <=7.5KB p710_slide_slots.json with inline speaker_notes (no separate .md file)
+    def t26(td: Path) -> None:
+        import sys as _sys
+
+        cli_dir = str(Path(__file__).resolve().parents[1])
+        if cli_dir not in _sys.path:
+            _sys.path.insert(0, cli_dir)
+        from adapt_deck_cli import execute_finalize, execute_run_all
+
+        cj = _write_rich_case(td / "in", path_contract)
+        t1 = execute_run_all(cj, None, td / "work", td / "out", autofix=True)
+        assert t1["ok"] is True and t1["status"] == "answered" and t1["brief_bytes"] <= 6500
+
+        # Create ONE compact <=7.5KB JSON with inline speaker_notes and NO p710_speaker_notes.md
+        sp, np = _write_synthetic_split_turn_inputs(td / "work")
+        np.unlink(missing_ok=True)
+        doc = json.loads(sp.read_text(encoding="utf-8"))
+        inline_cues = [
+            "Welcome colleagues; over ten minutes we connect dry-etch scattering limits, thermal reflow, and 48-chip benchmarks.",
+            "Stress orally how reactive-ion etching creates sidewall roughness that stalls optical processor power budgets.",
+            "Walk causally through LPCVD stress control and surface diffusion smoothing, noting Fig. 1 has no raster file.",
+            "Direct eyes across the bottom row of Table 1 so listeners see yield rising alongside quality factor.",
+            "Orient listeners to spectrum axes before explaining how cladding suppresses thermal drift over 720 hours.",
+            "Confirm both plotted bar series share one vertical unit in decibels per meter without mixed scales.",
+            "Acknowledge bend-radius and wafer-diameter scope upfront so Q&A targets 200 mm pilot runs productively.",
+        ]
+        for sl, cue in zip(doc["slides"], inline_cues):
+            sl["speaker_notes"] = cue
+        FileCodec.write_json_lf(sp, doc, minify=True)
+        assert sp.stat().st_size <= 10500, sp.stat().st_size
+        assert not (td / "work" / "p710_speaker_notes.md").exists()
+
+        fin = execute_finalize(cj, None, td / "work", td / "out", autofix=True)
+        assert fin["ok"] is True and fin["status"] == "answered" and fin["hard_fails"] == [], fin
+        assert "inline_notes=7" in str(fin.get("assembly_detail") or ""), fin
+        notes_out = (td / "out" / "speaker-notes.md").read_text(encoding="utf-8")
+        assert "200 mm pilot runs" in notes_out and "bottom row of Table 1" in notes_out
+
+    # T27: Minimal 4-key patch-overlay merge inheriting Turn-1 exhibits/layouts/quotes + outcome-column chart ranking
+    def t27(td: Path) -> None:
+        import sys as _sys
+
+        cli_dir = str(Path(__file__).resolve().parents[1])
+        if cli_dir not in _sys.path:
+            _sys.path.insert(0, cli_dir)
+        from adapt_deck_cli import execute_finalize, execute_run_all
+
+        cdir = td / "lfp_case"
+        cdir.mkdir(parents=True, exist_ok=True)
+        _make_template_pptx(cdir / "conf_tpl.pptx", inject_screen4x3=True)
+        _make_sample_png(cdir / "fig2_cycling_stability.png", 540, 340)
+        (cdir / "task.md").write_text("Create a 6-7 slide English conference deck from material.md and table1_samples.csv.\n", encoding="utf-8")
+        (cdir / "material.md").write_text(
+            "# Hierarchical Carbon-Coated LiFePO4 Cathode for High-Rate Cycling\n\n"
+            "## Problem\nOlivine LiFePO4 cathodes suffer from low intrinsic electronic conductivity and sluggish Li+ diffusion.\n\n"
+            "## Method\nWe fabricated a hierarchical porous carbon-coated LFP composite (C-LFP-H, 4.8 wt% carbon) at 2.5 mg/cm2 loading.\n\n"
+            "## Results\nThe electrode retained 92.0% of its initial capacity after 500 cycles at 1 A/g (161.4 mAh/g initial vs 141.2 mAh/g Bare-LFP, Table 1).\n"
+            "Figure 2 presents the cycling stability across Bare-LFP, C-LFP-U, and C-LFP-H over 500 cycles.\n\n"
+            "## Limitations\nFull-cell pouch testing against graphite anodes and high-loading (>10 mg/cm2) cathodes remain unverified.\n",
+            encoding="utf-8",
+        )
+        (cdir / "table1_samples.csv").write_text(
+            "Sample_ID,Carbon_wt_pct,Mass_Loading_mg_cm2,Initial_Cap_mAh_g,Retention_500cyc_1A_g_pct,Replicates_n\n"
+            "Bare-LFP,0.0,2.5,141.2,74.0,3\n"
+            "C-LFP-U,3.1,2.5,152.6,84.5,3\n"
+            "C-LFP-H,4.8,2.5,161.4,92.0,3\n",
+            encoding="utf-8",
+        )
+        cj = cdir / "case.json"
+        FileCodec.write_json_lf(
+            cj,
+            {
+                "case_id": "selftest-patch-lfp-27",
+                "title": "Hierarchical Carbon-Coated LFP Cathode",
+                "slide_count_range": [6, 7],
+                "task_file": "task.md",
+                "template_file": "conf_tpl.pptx",
+                "output_contract": path_contract,
+            },
+        )
+        t1 = execute_run_all(cj, None, td / "work", td / "out", autofix=True)
+        assert t1["ok"] is True and t1["status"] == "answered" and t1["slides"] >= 6, t1
+        # Verify outcome-column ranking: Retention_500cyc_1A_g_pct (%) strictly beats Carbon_wt_pct (wt%)!
+        base_plan = json.loads((td / "work" / "p710_baseline_plan.json").read_text(encoding="utf-8"))
+        chart_sl = next((s for s in base_plan["slides"] if s.get("chart")), None)
+        assert chart_sl is not None, base_plan["slides"]
+        assert chart_sl["chart"]["y_unit"] == "%", chart_sl["chart"]
+        assert any("retention" in ser["name"].lower() for ser in chart_sl["chart"]["series"]), chart_sl["chart"]
+
+        # Write minimal 4-key-per-slide polish JSON (OMITTING role, layout_idx, table_csv, chart_spec, images, evidence!)
+        patch_slides = []
+        for s in base_plan["slides"]:
+            sno = s["slide_no"]
+            patch_slides.append(
+                {
+                    "slide_no": sno,
+                    "action_title": f"Polished Slide {sno}: C-LFP-H Retains 92.0% After 500 Cycles" if sno > 1 else "Hierarchical Carbon-Coated LiFePO4 Cathode Delivers 92.0% Retention",
+                    "bullets": [] if sno == 1 else [f"Verified quantitative highlight on Slide {sno}: C-LFP-H reaches 161.4 mAh/g and 92.0% retention vs 74.0% Bare-LFP."],
+                    "speaker_notes": f"Oral walkthrough cue #{sno}: connect experimental evidence calmly to audience questions without reading on-screen text.",
+                }
+            )
+        patch_doc = {
+            "deck_title": "Hierarchical Carbon-Coated LiFePO4 Cathode Delivers 92.0% Retention",
+            "subtitle": "8-Minute Oral Presentation | Electrochemistry Benchmark",
+            "summary": "Polished 7-slide deck confirming 92.0% 500-cycle retention (+18.0 percentage points over Bare-LFP) with full 6-column Table 1 and Fig. 2.",
+            "unresolved_issues": ["Full-cell pouch testing against graphite anodes remains unverified."],
+            "slides": patch_slides,
+        }
+        sp = td / "work" / "p710_slide_slots.json"
+        FileCodec.write_json_lf(sp, patch_doc)
+        assert sp.stat().st_size <= 10500, sp.stat().st_size
+
+        fin = execute_finalize(cj, None, td / "work", td / "out", autofix=True)
+        assert fin["ok"] is True and fin["status"] == "answered" and fin["hard_fails"] == [], fin
+        assert f"patch_inherited={len(base_plan['slides'])}" in str(fin.get("assembly_detail") or ""), fin
+        assert fin["tables_count"] >= 1 and fin["charts_count"] >= 1, fin
+        ev_map = json.loads((td / "out" / "slide-evidence-map.json").read_text(encoding="utf-8"))
+        assert any("fig2_cycling_stability.png" in (s.get("images") or []) for s in ev_map["slides"]), ev_map["slides"]
+        assert all(s.get("evidence") for s in ev_map["slides"]), "Turn-1 verbatim evidence must be inherited!"
+        assert ev_map["slides"][1]["action_title"].startswith("Polished Slide 2:"), ev_map["slides"][1]
+
+    # T28: Complete-sentence verbatim quotes (zero mid-sentence chops) + Slide 4/5/6 evidence anchoring & overlay re-anchoring + honest font_substitution status
+    def t28(td: Path) -> None:
+        import sys as _sys
+
+        cli_dir = str(Path(__file__).resolve().parents[1])
+        if cli_dir not in _sys.path:
+            _sys.path.insert(0, cli_dir)
+        from adapt_deck_cli import execute_finalize, execute_run_all
+
+        cdir = td / "pv_case"
+        cdir.mkdir(parents=True, exist_ok=True)
+        _make_template_pptx(cdir / "inst_tpl.pptx", inject_screen4x3=True)
+        _make_sample_png(cdir / "fig2_pv_stability.png", 600, 300)
+        (cdir / "task.md").write_text("生成 6-8 页中文学术汇报演示文稿，包含 6 列性能表与湿热稳定性配图。\n", encoding="utf-8")
+        (cdir / "paper_excerpt.md").write_text(
+            "# 双功能膦酸分子钝化钙钛矿-硅叠层太阳电池埋底界面研究\n\n"
+            "单片钙钛矿-硅叠层太阳电池在商业化绒面硅基底上制备时，空穴传输层自组装单分子层易在金字塔尖端发生团聚与脱附，导致非辐射复合损失显著升高，开路电压（Voc）长期被限制在 1.88 V 以下，且在 85 °C 湿热老化下迅速衰减。\n\n"
+            "本研究设计了含咔唑锚定基团与氟代联苯尾链的双功能膦酸分子（FBP-PA），通过两步共组装工艺在绒面硅氧化铟锡界面形成致密单层（Fig. 1 器件叠层与界面键合示意）。XPS 与 KPFM 证实，FBP-PA 将表面功函数由 4.92 eV 提升至 5.21 eV，并使金字塔尖端与谷底的电势起伏从 74 mV 降至 19 mV。\n\n"
+            "在标准 AM 1.5G 光照下（有效面积 1.04 cm2），经 FBP-PA 钝化的叠层电池认证光电转换效率（PCE）由对照组的 29.4% 提升至 32.6%，开路电压由 1.87 V 提高至 1.96 V，填充因子（FF）由 79.8% 增至 83.4%（Fig. 2A，Table 1）。依据 IEC 61215 湿热加速测试（85 °C / 85% RH，连续 1,000 小时），封装器件保持了初始效率的 93.8%，显著优于对照组（71.2%，n = 12 器件，p < 0.001，Fig. 2B）。\n\n"
+            "本研究存在两项边界条件：（1）当前 32.6% 的认证效率基于 1.04 cm2 实验室小面积电池，面向 M6 尺寸（274 cm2）大面积狭缝涂布的成膜均匀性仍待中试线验证；（2）室外多季节昼夜冷热循环（-40 °C 至 85 °C）下的长期封装界面疲劳尚未完成实测。\n",
+            encoding="utf-8",
+        )
+        (cdir / "table1_pv_metrics.csv").write_text(
+            "Group,Voc_V,Jsc_mA_cm2,FF_pct,PCE_pct,DampHeat_1000h_Retention_pct\n"
+            "Control (Me-4PACz n=12),1.87 ± 0.02,19.7 ± 0.3,79.8 ± 1.1,29.4 ± 0.5,71.2 ± 2.8\n"
+            "FBP-PA Passivated (n=12),1.96 ± 0.01,19.9 ± 0.2,83.4 ± 0.7,32.6 ± 0.3,93.8 ± 1.4\n",
+            encoding="utf-8",
+        )
+        cj = cdir / "case.json"
+        FileCodec.write_json_lf(
+            cj,
+            {
+                "case_id": "selftest-pv-quotes-28",
+                "title": "钙钛矿-硅叠层太阳电池界面钝化研究",
+                "slide_count_range": [6, 8],
+                "task_file": "task.md",
+                "template_file": "inst_tpl.pptx",
+                "output_contract": path_contract,
+            },
+        )
+        t1 = execute_run_all(cj, None, td / "work", td / "out", autofix=True)
+        assert t1["ok"] is True and t1["status"] == "answered" and t1["hard_fails"] == [], t1
+        ev_map = json.loads((td / "out" / "slide-evidence-map.json").read_text(encoding="utf-8"))
+        slides_ev = ev_map["slides"]
+
+        # Slide 4 (Table 1) MUST cite P004 Sentence 1, NEVER P005 (limit)!
+        s4_evs = slides_ev[3]["evidence"]
+        s4_ev = s4_evs[0]
+        assert s4_ev["paragraph_id"] == "P004" and "29.4%" in s4_ev["quote"] and "32.6%" in s4_ev["quote"], s4_ev
+        assert s4_ev["quote"].startswith("在标准 AM 1.5G"), s4_ev
+
+        # Slide 5 (Fig. 2 stability) MUST cite P004 Sentence 2 (complete damp-heat sentence with 93.8% & Fig. 2B)!
+        s5_evs = slides_ev[4]["evidence"]
+        s5_ev = s5_evs[0]
+        assert s5_ev["paragraph_id"] == "P004" and s5_ev["quote"].startswith("依据 IEC 61215") and "93.8%" in s5_ev["quote"] and "Fig. 2B" in s5_ev["quote"], s5_ev
+
+        # Slide 6 (FF / PCE bar chart) MUST cite P004 Sentence 1 (83.4% / 79.8%), NOT P003 (XPS work function)!
+        s6_evs = slides_ev[5]["evidence"]
+        s6_ev = s6_evs[0]
+        assert s6_ev["paragraph_id"] == "P004" and "83.4%" in s6_ev["quote"] and "79.8%" in s6_ev["quote"], s6_ev
+
+        # Every slide quote MUST start cleanly (zero mid-word/mid-sentence chops)
+        corpus_txt = (td / "work" / "p710_corpus.txt").read_text(encoding="utf-8")
+        for s_item in slides_ev:
+            for ev in s_item["evidence"]:
+                q = ev["quote"]
+                assert q in corpus_txt, q
+                assert not q.startswith(("，", "。", "；", "）", ")", "、")), q
+
+        # Minimal 4-key patch-overlay re-anchors evidence cleanly to polished Slide 4/5/6 claims!
+        base_plan = json.loads((td / "work" / "p710_baseline_plan.json").read_text(encoding="utf-8"))
+        patch_slides = []
+        for sl in base_plan["slides"]:
+            sno = sl["slide_no"]
+            if sno == 5:
+                at = "湿热 1,000 小时后封装器件保持 93.8% 初始效率，显著优于对照组 71.2%"
+                bl = ["85 °C / 85% RH 连续 1,000 小时测试中，FBP-PA 组保持率达 93.8%（Fig. 2B）。", "对照组保持率仅 71.2%（n = 12 器件，p < 0.001）。"]
+            elif sno == 6:
+                at = "填充因子 FF 由 79.8% 升至 83.4%，认证 PCE 由 29.4% 升至 32.6%"
+                bl = ["柱状图对比 Table 1 百分比指标：FF 提升 +3.6 个百分点，PCE 提升 +3.2 个百分点。"]
+            else:
+                at, bl = sl["action_title"], sl["bullets"]
+            patch_slides.append({"slide_no": sno, "action_title": at, "bullets": bl, "speaker_notes": f"第{sno}页口头讲授：紧扣实测参数与实验边界，平稳衔接下一页论证。"})
+        base_s1 = base_plan["slides"][0]
+        FileCodec.write_json_lf(td / "work" / "p710_slide_slots.json", {"deck_title": base_s1["action_title"], "summary": "精修钙钛矿-硅叠层电池 8 页汇报，覆盖 32.6% PCE、83.4% FF 与 93.8% 湿热保持率。", "slides": patch_slides})
+        fin = execute_finalize(cj, None, td / "work", td / "out", autofix=True)
+        assert fin["ok"] is True and fin["status"] == "answered" and fin["hard_fails"] == [], fin
+        ev_map2 = json.loads((td / "out" / "slide-evidence-map.json").read_text(encoding="utf-8"))
+        ev2_s5 = ev_map2["slides"][4]["evidence"]
+        ev2_s6 = ev_map2["slides"][5]["evidence"]
+        assert ev2_s5[0]["quote"].startswith("依据 IEC 61215"), ev2_s5
+        assert "83.4%" in ev2_s6[0]["quote"] and ev2_s6[0]["paragraph_id"] == "P004", ev2_s6
+
+        # Honest font_substitution status when LibreOffice is absent
+        exp_chk = json.loads((td / "out" / "slide-export-checks.json").read_text(encoding="utf-8"))
+        if not exp_chk["pdf_export"].get("libreoffice_available", False):
+            assert exp_chk["font_substitution"]["status"] == "not_verified_libreoffice_unavailable", exp_chk["font_substitution"]
+
     tests: List[Tuple[str, Callable[[Path], None]]] = [
-        ("T01_turn1_extract_partial_chunks_master_spec", t01),
-        ("T02_full_4stage_split_turn_6col_csv_zero_residues", t02),
+        ("T01_turn1_run_all_complete_deck_and_brief", t01),
+        ("T02_full_3step_polish_6col_csv_zero_residues", t02),
         ("T03_potx_and_screen4x3_conflict_fix", t03),
         ("T04_untouched_starting_deck_zero_drift", t04),
         ("T05_2d_aabb_repulsion_and_oob_autofix", t05),
@@ -961,8 +1211,8 @@ def run_all_selftests() -> Tuple[int, List[Dict[str, Any]]]:
         ("T10_mixed_unit_chart_coercion_and_fake_img_strip", t10),
         ("T11_notes_isolation_and_echo_detection", t11),
         ("T12_fabricated_quote_rejection", t12),
-        ("T13_corrupt_slots_graceful_nonblocking_fallback", t13),
-        ("T14_idempotent_repeated_build_finalize", t14),
+        ("T13_lossless_finalize_missing_and_corrupt_slots", t13),
+        ("T14_idempotent_repeated_finalize", t14),
         ("T15_sandbox_discovery_and_p710_run_state", t15),
         ("T16_topologies_input_json_and_wenyon_c01", t16),
         ("T17_three_state_missing_empty_corrupt_rc0", t17),
@@ -974,6 +1224,9 @@ def run_all_selftests() -> Tuple[int, List[Dict[str, Any]]]:
         ("T23_zero_synthetic_csv_verbatim_and_tabular_extract_fidelity", t23),
         ("T24_multi_slide_overflow_split_zero_c03_clone_and_compact_4bullet", t24),
         ("T25_decimal_filename_preservation_disclaimer_guard_and_sentence_trim", t25),
+        ("T26_single_file_inline_notes_polish_and_lossless_finalize", t26),
+        ("T27_minimal_4key_patch_overlay_and_outcome_chart_rank", t27),
+        ("T28_complete_sentence_quotes_and_slide456_evidence_anchoring", t28),
     ]
     for tname, tfn in tests:
         _run_case(tname, tfn)

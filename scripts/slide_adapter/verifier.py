@@ -957,11 +957,12 @@ class MultiTierRenderer:
                         "blank_slides": 0,
                     },
                     "font_substitution": {
+                        "status": "not_verified_libreoffice_unavailable",
                         "checked": False,
                         "pdf_fonts": [],
                         "expected_fonts": list(expected_fonts),
                         "substituted_fonts": [],
-                        "substitution_detected": False,
+                        "substitution_detected": None,
                     },
                     "previews": pngs,
                     "svg_previews": svg_refs,
@@ -991,11 +992,12 @@ class MultiTierRenderer:
                 "blank_slides": 0,
             },
             "font_substitution": {
+                "status": "not_verified_libreoffice_unavailable",
                 "checked": False,
                 "pdf_fonts": [],
                 "expected_fonts": list(expected_fonts),
                 "substituted_fonts": [],
-                "substitution_detected": False,
+                "substitution_detected": None,
             },
             "previews": pngs,
             "svg_previews": svg_refs,
@@ -1088,6 +1090,7 @@ class MultiTierRenderer:
             if ne and found and not any(ne in nf or nf in ne for nf in norm_f):
                 subs.append({"expected": ef, "observed": ", ".join(found[:6])})
         return {
+            "status": "substitution_detected" if subs else "verified_no_substitution",
             "checked": True,
             "pdf_fonts": found[:16],
             "expected_fonts": list(expected_fonts),
@@ -1554,31 +1557,64 @@ class ContractPackager:
     """Runs quote audit, syncs final post-repair deck_sha256 everywhere, and emits minified superset result.json."""
 
     @classmethod
-    def write_turn1_partial_result(cls, bundle: InputBundle, out_dir: Path) -> Dict[str, Any]:
-        """Emits an honest Turn-1 status='partial' snapshot during extraction (never shortcuts terminal 'answered')."""
-        out_dir.mkdir(parents=True, exist_ok=True)
-        case_id = bundle.case_id
-        contract = bundle.output_contract
-        if bundle.input_state in ("missing", "empty", "corrupt", "oversized"):
-            err_status = "input_error" if bundle.input_state in ("corrupt", "oversized") else "insufficient_evidence"
-            mapped = cls._map_status(err_status, contract)
-            detail = f"Input state '{bundle.input_state}': {bundle.input_error or 'no readable source materials'}"
-            res_payload = cls._build_degraded_result(case_id, mapped, bundle.input_state, detail, contract)
-            sz = FileCodec.write_json_lf(out_dir / "result.json", res_payload, minify=True)
-            return {"ok": True, "stage": "extract", "case_id": case_id, "status": mapped, "input_state": bundle.input_state, "result_json_bytes": sz}
-
-        partial_status = cls._map_status("partial", contract)
-        payload: Dict[str, Any] = {
-            "case_id": case_id,
-            "status": partial_status,
-            "case_status": "extract_partial",
-            "stage": "turn1_extract_only",
-            "summary": f"Turn-1 extraction completed for '{case_id}' ({len(bundle.paragraphs)} paragraphs, {len(bundle.tables)} tables, {len(bundle.images)} figures); awaiting Turn-3A slide slots and Turn-3B speaker notes before build-finalize.",
-            "next_action": "READ_P710_BRIEF_AND_AUTHOR_SLOTS_AND_NOTES",
-            "manual_confirmation": {"status": "pending_human_review", "confirmed_by": None, "confirmed_at": None},
+    def check_existing_baseline_intact(cls, out_dir: Path, bundle: InputBundle) -> Optional[Dict[str, Any]]:
+        """Verifies whether a complete, positive-status Turn-1 baseline is already intact in out_dir for lossless finalize."""
+        deck_path = out_dir / "deck.pptx"
+        res_path = out_dir / "result.json"
+        if not deck_path.is_file() or not res_path.is_file():
+            return None
+        res_doc, err = FileCodec.read_json_safe(res_path)
+        if err is not None or not isinstance(res_doc, dict):
+            return None
+        status_val = str(res_doc.get("status") or "").strip().lower()
+        if status_val not in ("answered", "success", "completed", "complete", "ok", "passed"):
+            return None
+        actual_sha = FileCodec.sha256_file(deck_path)
+        if not actual_sha or str(res_doc.get("deck_sha256") or "") != actual_sha:
+            return None
+        ver = res_doc.get("verification") if isinstance(res_doc.get("verification"), dict) else {}
+        if not ver.get("passed") or (ver.get("hard_fails") or []):
+            return None
+        slides_n = int(ver.get("slides_count") or 0)
+        min_req = 6 if (bundle.slide_max >= 6 and not bundle.untouched_slide_indices) else 1
+        if slides_n < min_req:
+            return None
+        required_files = (
+            "deck.pdf",
+            "speaker-notes.md",
+            "mapping-report.md",
+            "format-spec.json",
+            "template-application.json",
+            "slide-evidence-map.json",
+            "slide-export-checks.json",
+        )
+        if any(not (out_dir / fn).is_file() for fn in required_files):
+            return None
+        return {
+            "ok": True,
+            "status": str(res_doc.get("status")),
+            "case_status": str(res_doc.get("case_status") or "complete"),
+            "case_id": str(res_doc.get("case_id") or bundle.case_id),
+            "slides": slides_n,
+            "slides_count": slides_n,
+            "deck_sha256": actual_sha,
+            "tables_count": int(ver.get("tables_count") or 0),
+            "charts_count": int(ver.get("charts_count") or 0),
+            "master_byte_identical": bool(ver.get("master_byte_identical", True)),
+            "theme_byte_identical": bool(ver.get("theme_byte_identical", True)),
+            "ph_bound_shapes": int(ver.get("ph_bound_shapes") or 0),
+            "bare_txbox": int(ver.get("bare_txbox") or 0),
+            "aabb_overlaps": int(ver.get("aabb_overlaps") or 0),
+            "untouched_drifts": int(ver.get("untouched_drifts") or 0),
+            "wcag_fails": int(ver.get("wcag_fails") or 0),
+            "quotes_verified": f"{ver.get('quotes_verified', 0)}/{ver.get('quotes_checked', 0)}",
+            "pdf_export_status": str(ver.get("pdf_export_status") or ""),
+            "pdf_renderer": str(ver.get("pdf_renderer") or ""),
+            "previews_count": len((res_doc.get("deliverables") or {}).get("previews") or []),
+            "hard_fails": [],
+            "result_json": "result.json",
+            "result_json_bytes": res_path.stat().st_size,
         }
-        sz = FileCodec.write_json_lf(out_dir / "result.json", payload, minify=True)
-        return {"ok": True, "stage": "extract", "case_id": case_id, "status": partial_status, "result_json_bytes": sz}
 
     def verify_and_package(
         self,
@@ -1692,9 +1728,9 @@ class ContractPackager:
         # Always emit mapping-report.md AND any contract-declared .md report path (e.g. adaptation-evidence-report.md)
         report_md_name = self._write_mapping_and_contract_reports(out_dir, case_id, contract, ev_map, checks, tpl_app, render_res, post_sha)
 
-        internal_status = "answered" if passed else "partial"
+        internal_status = "answered" if passed else "incomplete"
         final_status = self._map_status(internal_status, contract)
-        case_status = "complete" if passed else "partial"
+        case_status = "complete" if passed else "incomplete"
 
         all_sources = FileCodec.unique_names(
             (bundle.source_files.get("pdfs") or [])
@@ -2063,8 +2099,8 @@ class ContractPackager:
         low = {a.lower(): a for a in allowed}
         prefs = {
             "answered": ("answered", "success", "complete", "completed", "ok", "passed"),
-            "partial": ("partial", "incomplete"),
-            "insufficient_evidence": ("insufficient_evidence", "insufficient_input", "partial", "failed"),
+            "incomplete": ("incomplete", "needs_review", "failed"),
+            "insufficient_evidence": ("insufficient_evidence", "insufficient_input", "failed"),
             "input_error": ("input_error", "error", "failed"),
         }
         for c in prefs.get(internal_status, (internal_status,)):
@@ -2152,7 +2188,7 @@ class ContractPackager:
             "case_id": case_id,
             "status": mapped_status,
             "case_status": input_state,
-            "deck_sha256": None,
+            "deck_sha256": "",
             "compliance_checks": {"C01": "fail"},
             "summary": detail,
             "deliverables": {},
@@ -2168,10 +2204,10 @@ class ContractPackager:
                 continue
             if isinstance(cspec, dict) and cspec.get("type") == "path":
                 doc[ck] = {"type": "path", "value": ""}
-            elif (isinstance(cspec, dict) and cspec.get("type") == "array") or any(w in ck.lower() for w in ("issue", "unresolved")):
+            elif (isinstance(cspec, dict) and cspec.get("type") == "array") or any(w in ck.lower() for w in ("issue", "unresolved", "exception")):
                 doc[ck] = [detail]
             else:
-                doc[ck] = None
+                doc[ck] = ""
         return doc
 
     @staticmethod
